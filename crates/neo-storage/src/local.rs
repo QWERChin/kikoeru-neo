@@ -293,6 +293,99 @@ impl LocalStorage {
         })
     }
 
+    fn walk_partial_blocking(&self, dir: &RawPath) -> Result<crate::PartialWalk, StorageError> {
+        // Walk the whole directory tree inside one blocking call using one root
+        // fd and relative `openat(..., O_NOFOLLOW)` handles per child directory.
+        // This preserves exact symlink/containment/error semantics while
+        // eliminating per-subdirectory `spawn_blocking` + `open_root` overhead.
+        let root = self.open_root()?;
+        let root_dir = self.open_beneath(&root, dir, OFlags::DIRECTORY | OFlags::RDONLY)?;
+        let mut walk = crate::PartialWalk::default();
+        let mut stack: Vec<(RawPath, OwnedFd)> = vec![(RawPath::root(), root_dir)];
+        while let Some((rel, fd)) = stack.pop() {
+            let full = dir.join_path(&rel);
+            let mut reader = match Dir::read_from(&fd) {
+                Ok(r) => r,
+                Err(e) => {
+                    let err = self.errno(&full, e);
+                    if rel.is_root() {
+                        return Err(err);
+                    }
+                    walk.failed.push((rel, err));
+                    continue;
+                }
+            };
+            let mut entries = Vec::new();
+            let mut read_err = None;
+            while let Some(item) = reader.read() {
+                let item = match item {
+                    Ok(item) => item,
+                    Err(e) => {
+                        read_err = Some(self.errno(&full, e));
+                        break;
+                    }
+                };
+                let name = item.file_name().to_bytes();
+                if name == b"." || name == b".." {
+                    continue;
+                }
+                let stat = match rfs::statat(&fd, item.file_name(), AtFlags::SYMLINK_NOFOLLOW) {
+                    Ok(stat) => stat,
+                    Err(e) => {
+                        read_err = Some(StorageError::Unavailable(format!(
+                            "{}/{}: {e}",
+                            full.to_string_lossy(),
+                            String::from_utf8_lossy(name)
+                        )));
+                        break;
+                    }
+                };
+                entries.push(entry(name.to_vec(), &stat));
+            }
+            if let Some(err) = read_err {
+                if rel.is_root() {
+                    return Err(err);
+                }
+                walk.failed.push((rel, err));
+                continue;
+            }
+            if full.is_root() && entries.is_empty() {
+                return Err(self.empty_root());
+            }
+            entries.sort_by(|a, b| a.name.cmp(&b.name));
+            let mut subdirs = Vec::new();
+            for item in entries {
+                let path = rel
+                    .join(&item.name)
+                    .map_err(|e| StorageError::Upstream(format!("bad name in listing: {e}")))?;
+                if item.kind == EntryKind::Dir {
+                    match rfs::openat(
+                        &fd,
+                        OsStr::from_bytes(&item.name),
+                        OFlags::DIRECTORY | OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                        Mode::empty(),
+                    ) {
+                        Ok(child_fd) => subdirs.push((path.clone(), child_fd)),
+                        Err(e) => {
+                            let child_full = dir.join_path(&path);
+                            let err = match self.errno(&child_full, e) {
+                                StorageError::NotFound => StorageError::Unavailable(format!(
+                                    "{} changed during the walk",
+                                    child_full.to_string_lossy()
+                                )),
+                                other => other,
+                            };
+                            walk.failed.push((path.clone(), err));
+                        }
+                    }
+                }
+                walk.entries.push(crate::WalkEntry { path, entry: item });
+            }
+            stack.extend(subdirs.into_iter().rev());
+        }
+        Ok(walk)
+    }
+
     async fn blocking<T: Send + 'static>(
         &self,
         f: impl FnOnce(&Self) -> Result<T, StorageError> + Send + 'static,
@@ -309,6 +402,11 @@ impl Storage for LocalStorage {
     async fn list(&self, dir: &RawPath) -> Result<Vec<Entry>, StorageError> {
         let dir = dir.clone();
         self.blocking(move |s| s.list_blocking(&dir)).await
+    }
+
+    async fn walk_partial(&self, dir: &RawPath) -> Result<crate::PartialWalk, StorageError> {
+        let dir = dir.clone();
+        self.blocking(move |s| s.walk_partial_blocking(&dir)).await
     }
 
     async fn stat(&self, path: &RawPath) -> Result<Entry, StorageError> {

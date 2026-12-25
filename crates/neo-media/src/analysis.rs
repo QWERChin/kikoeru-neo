@@ -219,9 +219,46 @@ impl Peaks {
             self.sample(i16::from_le_bytes([low, high]));
             bytes = rest;
         }
-        let (pairs, rest) = bytes.as_chunks::<2>();
-        for pair in pairs {
-            self.sample(i16::from_le_bytes(*pair));
+        let (mut pairs, rest) = bytes.as_chunks::<2>();
+        // Finish the partial bucket first so the bulk loop operates on aligned
+        // 80-sample chunks without per-sample bucket branches.
+        if self.in_bucket > 0 && !pairs.is_empty() {
+            let need = (FINE_SAMPLES - self.in_bucket).min(pairs.len());
+            let (head, tail) = pairs.split_at(need);
+            let mut cur = self.current;
+            for pair in head {
+                cur = cur.max(i16::from_le_bytes(*pair).unsigned_abs());
+            }
+            self.current = cur;
+            self.in_bucket += need;
+            self.samples += need as u64;
+            if self.in_bucket == FINE_SAMPLES {
+                self.fine.push(self.current);
+                self.current = 0;
+                self.in_bucket = 0;
+            }
+            pairs = tail;
+        }
+        let (blocks, rem) = pairs.as_chunks::<FINE_SAMPLES>();
+        if !blocks.is_empty() {
+            self.fine.reserve(blocks.len());
+            for block in blocks {
+                let mut peak = 0u16;
+                for pair in block {
+                    peak = peak.max(i16::from_le_bytes(*pair).unsigned_abs());
+                }
+                self.fine.push(peak);
+            }
+            self.samples += (blocks.len() * FINE_SAMPLES) as u64;
+        }
+        if !rem.is_empty() {
+            let mut cur = self.current;
+            for pair in rem {
+                cur = cur.max(i16::from_le_bytes(*pair).unsigned_abs());
+            }
+            self.current = cur;
+            self.in_bucket += rem.len();
+            self.samples += rem.len() as u64;
         }
         self.carry = rest.first().copied();
     }

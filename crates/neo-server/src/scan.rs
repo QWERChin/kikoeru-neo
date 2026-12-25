@@ -33,8 +33,8 @@ const COVERS_SHARE: f64 = 0.05;
 
 /// What a scan task needs besides the root ID, which comes from the request
 /// or the stored payload.
-/// Queues a background ffprobe for one track.
-pub type ProbeQueue = Arc<dyn Fn(i64) -> BoxFuture<'static, ()> + Send + Sync>;
+/// Queues background ffprobes for a batch of tracks.
+pub type ProbeQueue = Arc<dyn Fn(Vec<i64>) -> BoxFuture<'static, ()> + Send + Sync>;
 
 #[derive(Clone)]
 pub struct ScanEnv {
@@ -145,11 +145,15 @@ pub fn job(env: ScanEnv, root_id: String, storage: Arc<dyn Storage>, kind: RootK
             // before a shutdown closes the database.
             let (probe_tx, mut probe_rx) = mpsc::unbounded_channel::<Vec<i64>>();
             let submit = async {
-                while let Some(ids) = probe_rx.recv().await {
-                    if let Some(queue) = &env.probes {
-                        for id in ids {
-                            queue(id).await;
+                while let Some(mut ids) = probe_rx.recv().await {
+                    while ids.len() < 256 {
+                        match probe_rx.try_recv() {
+                            Ok(more) => ids.extend(more),
+                            Err(_) => break,
                         }
+                    }
+                    if let Some(queue) = &env.probes {
+                        queue(ids).await;
                     }
                 }
             };
