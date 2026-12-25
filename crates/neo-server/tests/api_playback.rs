@@ -2,11 +2,9 @@
 
 mod common;
 
-use std::{process::Command, time::Duration};
-
 use axum::http::StatusCode;
-use common::{App, Req, app, app_low_disk, assert_error};
-use serde_json::{Value, json};
+use common::{App, Req, app, app_low_disk, assert_error, ffmpeg_audio, seed_audio_library};
+use serde_json::json;
 
 /// A work in the local root `lib` with a generated two-second wav, a text
 /// file, and a track marked missing.
@@ -15,68 +13,13 @@ async fn library() -> (App, String) {
 }
 
 async fn library_in(app: App) -> (App, String) {
-    app.user("admin", true).await;
-    app.user("alice", false).await;
-    let dir = app.library().join("RJ001");
-    std::fs::create_dir_all(&dir).unwrap();
-    let status = Command::new("ffmpeg")
-        .args([
-            "-nostdin",
-            "-loglevel",
-            "error",
-            "-f",
-            "lavfi",
-            "-i",
-            "sine=duration=2",
-            "-y",
-        ])
-        .arg(dir.join("01.wav"))
-        .status()
-        .expect("ffmpeg must be on PATH for these tests");
-    assert!(status.success());
-    std::fs::write(dir.join("readme.txt"), b"hello").unwrap();
-    let meta = std::fs::metadata(dir.join("01.wav")).unwrap();
-    let size = meta.len();
-    let mtime = meta
-        .modified()
-        .unwrap()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis();
-    app.exec(&format!(
-        "INSERT INTO roots (id, display_name) VALUES ('lib', 'Lib');
-         INSERT INTO works (id, code, title, metadata_src, created_at, updated_at)
-           VALUES (1, 'RJ000001', 'Work one', 'scan', 0, 0);
-         INSERT INTO work_locations (id, work_id, root_id, rel_path, display_path)
-           VALUES (1, 1, 'lib', CAST('RJ001' AS BLOB), 'RJ001');
-         INSERT INTO tracks (id, work_id, location_id, rel_path, display_path, sort_key, kind, size, mtime, missing_at) VALUES
-           (1, 1, 1, CAST('01.wav' AS BLOB), '01.wav', 'a', 'audio', {size}, {mtime}, NULL),
-           (2, 1, 1, CAST('readme.txt' AS BLOB), 'readme.txt', 'b', 'text', 5, 1000, NULL),
-           (3, 1, 1, CAST('gone.wav' AS BLOB), 'gone.wav', 'c', 'audio', 1, 1000, 1);"
-    ))
-    .await;
-    let token = app.login("alice").await;
-    (app, token)
+    seed_audio_library(app, "sine=duration=2", &[]).await
 }
 
 fn prepare(token: &str, can_play: &[&str], force: bool) -> Req {
     Req::post("/api/tracks/1/prepare")
         .token(token)
         .json(json!({"can_play": can_play, "force_fallback": force}))
-}
-
-async fn wait_done(app: &App, token: &str, task: &Value) -> Value {
-    let uri = format!("/api/tasks/{task}");
-    for _ in 0..300 {
-        let (status, body) = app.send(Req::get(&uri).token(token)).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        match body["state"].as_str().unwrap() {
-            "done" => return body,
-            "queued" | "running" => tokio::time::sleep(Duration::from_millis(50)).await,
-            other => panic!("task ended {other}: {body}"),
-        }
-    }
-    panic!("task {task} did not finish");
 }
 
 #[tokio::test]
@@ -113,7 +56,7 @@ async fn an_unplayable_format_is_transcoded_once_and_then_served() {
     assert_eq!(again["task_id"], first["task_id"], "one transcode per file");
     release.send(()).unwrap();
 
-    let done = wait_done(&app, &token, &first["task_id"]).await;
+    let done = app.wait_done(&token, &first["task_id"]).await;
     assert_eq!(
         done["result"],
         json!({"url": "/api/tracks/1/playable", "mime_type": "audio/mp4"})
@@ -141,7 +84,7 @@ async fn force_fallback_transcodes_even_a_playable_format() {
     let (app, token) = library().await;
     let (status, body) = app.send(prepare(&token, &["audio/wav"], true)).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
-    wait_done(&app, &token, &body["task_id"]).await;
+    app.wait_done(&token, &body["task_id"]).await;
 }
 
 #[tokio::test]
@@ -194,14 +137,9 @@ async fn a_queued_transcode_is_rebuilt_after_a_restart() {
          VALUES (50, 'transcode', 'x', 'queued', '{{\"track_id\": 1, \"key\": \"{key}\"}}', 0, 0)"
     ))
     .await;
-    let state = app.state.clone();
-    app.state
-        .scheduler()
-        .recover(|row| neo_server::http::rebuild_task(&state, row))
-        .await
-        .unwrap();
+    app.recover_tasks().await;
     let admin = app.login("admin").await;
-    let done = wait_done(&app, &admin, &json!(50)).await;
+    let done = app.wait_done(&admin, 50).await;
     assert_eq!(done["result"]["url"], "/api/tracks/1/playable");
     let (status, _, _) = app
         .send_raw(Req::get("/api/tracks/1/playable").token(&token))
@@ -221,7 +159,7 @@ async fn a_background_probe_stores_the_result() {
         .await
         .unwrap();
     let admin = app.login("admin").await;
-    let done = wait_done(&app, &admin, &json!(task.id)).await;
+    let done = app.wait_done(&admin, task.id).await;
     assert_eq!(done["kind"], "probe");
     let probe: Option<String> = sqlx::query_scalar("SELECT probe FROM tracks WHERE id = 1")
         .fetch_one(&app.db.sqlite().unwrap().read)
@@ -236,7 +174,7 @@ async fn a_background_probe_stores_the_result() {
         )
         .await
         .unwrap();
-    wait_done(&app, &admin, &json!(missing.id)).await;
+    app.wait_done(&admin, missing.id).await;
 }
 
 async fn key_of_track_1(app: &App) -> String {
@@ -263,47 +201,22 @@ async fn a_queued_transcode_for_an_older_version_of_the_file_fails() {
          VALUES (51, 'transcode', 'old', 'queued', '{\"track_id\": 1, \"key\": \"stale\"}', 0, 0)",
     )
     .await;
-    let state = app.state.clone();
-    app.state
-        .scheduler()
-        .recover(|row| neo_server::http::rebuild_task(&state, row))
-        .await
-        .unwrap();
+    app.recover_tasks().await;
     let admin = app.login("admin").await;
-    for _ in 0..100 {
-        let (_, body) = app.send(Req::get("/api/tasks/51").token(&admin)).await;
-        if body["state"] == "failed" {
-            assert_eq!(body["message"], "源文件已经变了，请重新播放");
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    panic!("the stale transcode did not fail");
+    let body = app.wait_task(&admin, 51).await;
+    assert_eq!(body["state"], "failed", "{body}");
+    assert_eq!(body["message"], "源文件已经变了，请重新播放");
 }
 
 #[tokio::test]
 async fn a_file_replaced_since_the_scan_is_probed_and_transcoded_as_it_is_now() {
     let (app, token) = library().await;
     let (_, first) = app.send(prepare(&token, &[], false)).await;
-    wait_done(&app, &token, &first["task_id"]).await;
+    app.wait_done(&token, &first["task_id"]).await;
 
     // Replace the file without rescanning. The row still has the old size.
     let path = app.library().join("RJ001/01.wav");
-    let status = Command::new("ffmpeg")
-        .args([
-            "-nostdin",
-            "-loglevel",
-            "error",
-            "-f",
-            "lavfi",
-            "-i",
-            "sine=duration=3",
-            "-y",
-        ])
-        .arg(&path)
-        .status()
-        .unwrap();
-    assert!(status.success());
+    ffmpeg_audio(&path, "sine=duration=3", &[]);
 
     let (status, second) = app.send(prepare(&token, &[], false)).await;
     assert_eq!(
@@ -312,7 +225,7 @@ async fn a_file_replaced_since_the_scan_is_probed_and_transcoded_as_it_is_now() 
         "the old transcode is not reused: {second}"
     );
     assert_ne!(second["task_id"], first["task_id"]);
-    wait_done(&app, &token, &second["task_id"]).await;
+    app.wait_done(&token, &second["task_id"]).await;
     let (status, _, _) = app
         .send_raw(Req::get("/api/tracks/1/playable").token(&token))
         .await;

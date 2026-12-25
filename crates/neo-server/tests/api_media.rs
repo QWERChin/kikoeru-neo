@@ -124,12 +124,7 @@ async fn head_returns_headers_only() {
 async fn a_media_token_in_the_query_is_accepted() {
     let (app, _) = library().await;
     let alice = 2;
-    let version: i64 = sqlx::query_scalar("SELECT token_version FROM users WHERE id = ?")
-        .bind(alice)
-        .fetch_one(&app.db.sqlite().unwrap().read)
-        .await
-        .unwrap();
-    let media = app.media_token(alice, version);
+    let media = app.media_token_for(alice).await;
     let (status, _, body) = app
         .send_raw(Req::get(&format!("/api/tracks/1/stream?token={media}")))
         .await;

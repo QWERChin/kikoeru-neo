@@ -18,26 +18,11 @@ async fn seed_works(app: &App, n: i64) {
 }
 
 fn ids(body: &Value) -> Vec<i64> {
-    body["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|w| w["id"].as_i64().unwrap())
-        .collect()
+    work_ids(body)
 }
 
 async fn list(app: &App, token: &str, query: &str) -> Value {
-    let (status, body) = app
-        .send(Req::get(&format!("/api/works{query}")).token(token))
-        .await;
-    assert_eq!(status, StatusCode::OK, "{query}: {body}");
-    assert_same_shape_with_nullable(
-        &body,
-        &sample("works-page.json"),
-        "works",
-        WORK_PAGE_NULLABLE,
-    );
-    body
+    app.works_page(token, query).await
 }
 
 #[tokio::test]

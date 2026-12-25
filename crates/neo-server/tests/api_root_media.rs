@@ -5,22 +5,18 @@ mod common;
 use std::{path::Path, process::Command, time::Duration};
 
 use axum::http::StatusCode;
-use common::{App, Req};
+use common::{App, Req, ffmpeg_audio};
 use serde_json::{Value, json};
 
 fn generate(root: &Path, frequency: u32) {
     let work = root.join("RJ000001");
     std::fs::create_dir_all(&work).unwrap();
     let file = work.join("01.wav");
-    let status = Command::new("ffmpeg")
-        .args(["-nostdin", "-loglevel", "error", "-f", "lavfi", "-i"])
-        .arg(format!(
-            "sine=frequency={frequency}:sample_rate=48000:duration=2"
-        ))
-        .arg(&file)
-        .status()
-        .unwrap();
-    assert!(status.success());
+    ffmpeg_audio(
+        &file,
+        &format!("sine=frequency={frequency}:sample_rate=48000:duration=2"),
+        &[],
+    );
     std::fs::File::options()
         .write(true)
         .open(file)
@@ -47,24 +43,6 @@ async fn scan(app: &App) {
         &neo_scanner::NoObserver,
         neo_db::now_ms(),
     )
-    .await
-    .unwrap();
-}
-
-async fn wait_done(app: &App, token: &str, task: &Value) {
-    tokio::time::timeout(Duration::from_secs(20), async {
-        loop {
-            let (status, body) = app
-                .send(Req::get(&format!("/api/tasks/{task}")).token(token))
-                .await;
-            assert_eq!(status, StatusCode::OK, "{body}");
-            match body["state"].as_str().unwrap() {
-                "done" => break,
-                "queued" | "running" => tokio::time::sleep(Duration::from_millis(20)).await,
-                _ => panic!("{body}"),
-            }
-        }
-    })
     .await
     .unwrap();
 }
@@ -118,14 +96,14 @@ async fn scan_with_background_probes(app: &App, token: &str) -> Vec<i64> {
         )
         .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
-    wait_done(app, token, &body["task_ids"][0]).await;
+    app.wait_done(token, &body["task_ids"][0]).await;
     // A completed scan has submitted all probes, but they may still be running.
     let (status, body) = app.send(Req::get("/api/tasks").token(token)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let mut probes = Vec::new();
     for task in body["items"].as_array().unwrap() {
         if task["kind"] == "probe" {
-            wait_done(app, token, &task["id"]).await;
+            app.wait_done(token, &task["id"]).await;
             probes.push(task["id"].as_i64().unwrap());
         }
     }
@@ -235,7 +213,7 @@ async fn relocating_a_root_reprocesses_identical_file_metadata() {
     let (app, token, b) = setup().await;
     let (status, body) = app.send(prepare(&token)).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
-    wait_done(&app, &token, &body["task_id"]).await;
+    app.wait_done(&token, &body["task_id"]).await;
     let (_, _, old_audio) = app
         .send_raw(Req::get("/api/tracks/1/playable").token(&token))
         .await;
@@ -243,7 +221,7 @@ async fn relocating_a_root_reprocesses_identical_file_metadata() {
         .send(Req::get("/api/tracks/1/loudness").token(&token))
         .await;
     if status == StatusCode::ACCEPTED {
-        wait_done(&app, &token, &body["task_id"]).await;
+        app.wait_done(&token, &body["task_id"]).await;
     } else {
         assert_eq!(status, StatusCode::OK, "{body}");
     }
@@ -256,7 +234,7 @@ async fn relocating_a_root_reprocesses_identical_file_metadata() {
         StatusCode::ACCEPTED,
         "the old source must miss: {body}"
     );
-    wait_done(&app, &token, &body["task_id"]).await;
+    app.wait_done(&token, &body["task_id"]).await;
     let (status, _, audio) = app
         .send_raw(Req::get("/api/tracks/1/playable").token(&token))
         .await;
@@ -341,26 +319,14 @@ exec ffmpeg "$@"
     .unwrap();
     relocate(&app, &token, &b).await;
     std::fs::write(gate.path().join("release"), b"").unwrap();
-    tokio::time::timeout(Duration::from_secs(20), async {
-        loop {
-            let (_, body) = app
-                .send(Req::get(&format!("/api/tasks/{}", task["task_id"])).token(&token))
-                .await;
-            match body["state"].as_str().unwrap() {
-                "failed" => break,
-                "queued" | "running" => tokio::time::sleep(Duration::from_millis(20)).await,
-                _ => panic!("old-source task must fail: {body}"),
-            }
-        }
-    })
-    .await
-    .unwrap();
+    let body = app.wait_task(&token, &task["task_id"]).await;
+    assert_eq!(body["state"], "failed", "old-source task must fail: {body}");
     let (status, body) = app
         .send(Req::get("/api/tracks/1/playable").token(&token))
         .await;
     common::assert_error(status, &body, StatusCode::CONFLICT, "media_not_ready");
     let (status, task) = app.send(prepare(&token)).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{task}");
-    wait_done(&app, &token, &task["task_id"]).await;
+    app.wait_done(&token, &task["task_id"]).await;
     app.state.scheduler().shutdown(Duration::from_secs(5)).await;
 }

@@ -2,13 +2,15 @@
 //! kikoeru schema as of its last migration that the live data has
 //! (20241110142802_custom_work_meta.js). Every row is made up.
 
+mod legacy_support;
+
 use std::{
     fs,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    process::{Command, Output},
 };
 
+use legacy_support::{count, create_old_db, open_neo_db, run_import_legacy as import, text};
 use serde_json::Value;
 use sqlx::{
     Row, SqlitePool,
@@ -80,24 +82,12 @@ impl Source {
     async fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("old");
-        fs::create_dir_all(path.join("sqlite")).unwrap();
         fs::create_dir_all(path.join("covers")).unwrap();
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(
-                SqliteConnectOptions::new()
-                    .filename(path.join("sqlite/db.sqlite3"))
-                    .create_if_missing(true),
-            )
-            .await
-            .unwrap();
-        sqlx::raw_sql(OLD_SCHEMA).execute(&pool).await.unwrap();
-        let data = OLD_DATA.replace(":memo", &format!("'{MEMO}'"));
-        sqlx::raw_sql(sqlx::AssertSqlSafe(data))
-            .execute(&pool)
-            .await
-            .unwrap();
-        pool.close().await;
+        let sql = format!(
+            "{OLD_SCHEMA}\n{}",
+            OLD_DATA.replace(":memo", &format!("'{MEMO}'"))
+        );
+        create_old_db(&path, &sql).await;
         // A symlinked cover is not followed, so RJ300000 has no cover.
         std::os::unix::fs::symlink(
             path.join("sqlite/db.sqlite3"),
@@ -120,41 +110,10 @@ impl Source {
     }
 }
 
-fn import(source: &Path, target: Option<&Path>, extra: &[&str]) -> Output {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_kikoeru-neo"));
-    cmd.env_remove("KIKOERU_DATA_DIR")
-        .env_remove("KIKOERU_LISTEN")
-        .env_remove("RUST_LOG");
-    if let Some(t) = target {
-        cmd.arg("--data-dir").arg(t);
-    }
-    cmd.arg("import-legacy")
-        .arg("--source")
-        .arg(source)
-        .args(extra)
-        .output()
-        .unwrap()
-}
-
 const ROOTS: [&str; 4] = ["--root", "Old A=a", "--root", "Old B=b"];
 
-fn text(out: &[u8]) -> String {
-    String::from_utf8_lossy(out).into_owned()
-}
-
 async fn open(target: &Path) -> SqlitePool {
-    SqlitePoolOptions::new()
-        .connect_with(
-            SqliteConnectOptions::new()
-                .filename(target.join("neo.sqlite3"))
-                .read_only(true),
-        )
-        .await
-        .unwrap()
-}
-
-async fn count(pool: &SqlitePool, sql: &'static str) -> i64 {
-    sqlx::query_scalar(sql).fetch_one(pool).await.unwrap()
+    open_neo_db(target, true).await
 }
 
 async fn work_id(pool: &SqlitePool, code: &str) -> i64 {

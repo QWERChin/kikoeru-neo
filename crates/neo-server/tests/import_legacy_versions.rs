@@ -2,12 +2,15 @@
 //! in import_legacy.rs, and on the different places a user may point it at.
 //! Every row is made up.
 
+mod legacy_support;
+
 use std::{
     fs,
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::Command,
 };
 
+use legacy_support::{count, create_old_db, open_neo_db, run_import_legacy as import, text};
 use serde_json::Value;
 use sqlx::{
     SqlitePool,
@@ -62,57 +65,14 @@ impl Source {
     async fn new(sql: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("old");
-        fs::create_dir_all(path.join("sqlite")).unwrap();
         fs::create_dir_all(path.join("covers")).unwrap();
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(
-                SqliteConnectOptions::new()
-                    .filename(path.join("sqlite/db.sqlite3"))
-                    .create_if_missing(true),
-            )
-            .await
-            .unwrap();
-        sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_owned()))
-            .execute(&pool)
-            .await
-            .unwrap();
-        pool.close().await;
+        create_old_db(&path, sql).await;
         Self { _dir: dir, path }
     }
 }
 
-fn import(source: &Path, target: Option<&Path>, extra: &[&str]) -> Output {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_kikoeru-neo"));
-    cmd.env_remove("KIKOERU_DATA_DIR").env_remove("RUST_LOG");
-    if let Some(t) = target {
-        cmd.arg("--data-dir").arg(t);
-    }
-    cmd.arg("import-legacy")
-        .arg("--source")
-        .arg(source)
-        .args(extra)
-        .output()
-        .unwrap()
-}
-
-fn text(out: &[u8]) -> String {
-    String::from_utf8_lossy(out).into_owned()
-}
-
 async fn open(target: &Path) -> SqlitePool {
-    SqlitePoolOptions::new()
-        .connect_with(
-            SqliteConnectOptions::new()
-                .filename(target.join("neo.sqlite3"))
-                .read_only(true),
-        )
-        .await
-        .unwrap()
-}
-
-async fn count(pool: &SqlitePool, sql: &'static str) -> i64 {
-    sqlx::query_scalar(sql).fetch_one(pool).await.unwrap()
+    open_neo_db(target, true).await
 }
 
 async fn extra(pool: &SqlitePool, code: &str) -> Value {

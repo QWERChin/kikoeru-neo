@@ -1,17 +1,17 @@
 //! `import-legacy --merge`: an old library's user data merged into a library
 //! that already exists. Every row is made up.
 
+mod legacy_support;
+
 use std::{
     fs,
     io::Write,
-    path::{Path, PathBuf},
+    path::PathBuf,
     process::{Command, Output, Stdio},
 };
 
-use sqlx::{
-    SqlitePool,
-    sqlite::{SqliteConnectOptions, SqlitePoolOptions},
-};
+use legacy_support::{count, create_old_db, open_neo_db as open, run_import_legacy, text};
+use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 
 /// The 0.6.14 schema with what the merge reads: two users, a favorite, two
 /// reviews and two play histories, for one work the new library has and
@@ -27,17 +27,7 @@ struct Dirs {
 async fn setup() -> Dirs {
     let dir = tempfile::tempdir().unwrap();
     let old = dir.path().join("old");
-    fs::create_dir_all(old.join("sqlite")).unwrap();
-    let pool = SqlitePoolOptions::new()
-        .connect_with(
-            SqliteConnectOptions::new()
-                .filename(old.join("sqlite/db.sqlite3"))
-                .create_if_missing(true),
-        )
-        .await
-        .unwrap();
-    sqlx::raw_sql(OLD).execute(&pool).await.unwrap();
-    pool.close().await;
+    create_old_db(&old, OLD).await;
 
     // A library with its own administrator and one scanned work.
     let library = dir.path().join("library");
@@ -73,37 +63,8 @@ async fn setup() -> Dirs {
     }
 }
 
-async fn open(library: &Path, read_only: bool) -> SqlitePool {
-    SqlitePoolOptions::new()
-        .connect_with(
-            SqliteConnectOptions::new()
-                .filename(library.join("neo.sqlite3"))
-                .read_only(read_only),
-        )
-        .await
-        .unwrap()
-}
-
 fn import(dirs: &Dirs, extra: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_kikoeru-neo"))
-        .env_remove("KIKOERU_DATA_DIR")
-        .env_remove("RUST_LOG")
-        .arg("--data-dir")
-        .arg(&dirs.library)
-        .arg("import-legacy")
-        .arg("--source")
-        .arg(&dirs.old)
-        .args(extra)
-        .output()
-        .unwrap()
-}
-
-fn text(out: &[u8]) -> String {
-    String::from_utf8_lossy(out).into_owned()
-}
-
-async fn count(db: &SqlitePool, sql: &'static str) -> i64 {
-    sqlx::query_scalar(sql).fetch_one(db).await.unwrap()
+    run_import_legacy(&dirs.old, Some(&dirs.library), extra)
 }
 
 #[tokio::test]

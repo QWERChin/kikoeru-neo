@@ -166,8 +166,16 @@ impl App {
             .token
     }
 
-    /// For responses that are not JSON, such as images.
-    pub async fn send_raw(&self, req: Req) -> (StatusCode, HeaderMap, Vec<u8>) {
+    pub async fn media_token_for(&self, user_id: i64) -> String {
+        let version: i64 = sqlx::query_scalar("SELECT token_version FROM users WHERE id = ?")
+            .bind(user_id)
+            .fetch_one(&self.db.sqlite().unwrap().read)
+            .await
+            .unwrap();
+        self.media_token(user_id, version)
+    }
+
+    pub async fn response(&self, req: Req) -> axum::response::Response {
         let mut builder = Request::builder().method(req.method).uri(&req.uri);
         if let Some(token) = &req.token {
             builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}"));
@@ -175,9 +183,21 @@ impl App {
         for (name, value) in &req.headers {
             builder = builder.header(name, value);
         }
-        let mut request = builder.body(Body::empty()).unwrap();
+        let body = match &req.body {
+            Some(text) => {
+                builder = builder.header(header::CONTENT_TYPE, "application/json");
+                Body::from(text.clone())
+            }
+            None => Body::empty(),
+        };
+        let mut request = builder.body(body).unwrap();
         request.extensions_mut().insert(ConnectInfo(req.peer));
-        let response = self.router.clone().oneshot(request).await.unwrap();
+        self.router.clone().oneshot(request).await.unwrap()
+    }
+
+    /// For responses that are not JSON, such as images.
+    pub async fn send_raw(&self, req: Req) -> (StatusCode, HeaderMap, Vec<u8>) {
+        let response = self.response(req).await;
         let status = response.status();
         let headers = response.headers().clone();
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
@@ -216,23 +236,7 @@ impl App {
     }
 
     pub async fn send(&self, req: Req) -> (StatusCode, Value) {
-        let mut builder = Request::builder().method(req.method).uri(&req.uri);
-        if let Some(token) = &req.token {
-            builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}"));
-        }
-        for (name, value) in &req.headers {
-            builder = builder.header(name, value);
-        }
-        let body = match &req.body {
-            Some(text) => {
-                builder = builder.header(header::CONTENT_TYPE, "application/json");
-                Body::from(text.clone())
-            }
-            None => Body::empty(),
-        };
-        let mut request = builder.body(body).unwrap();
-        request.extensions_mut().insert(ConnectInfo(req.peer));
-        let response = self.router.clone().oneshot(request).await.unwrap();
+        let response = self.response(req).await;
         let status = response.status();
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         let value = if bytes.is_empty() {
@@ -243,6 +247,145 @@ impl App {
         };
         (status, value)
     }
+
+    /// Polls a task until it leaves `queued` and `running`.
+    pub async fn wait_task(&self, token: &str, id: impl std::fmt::Display) -> Value {
+        let uri = format!("/api/tasks/{id}");
+        for _ in 0..1200 {
+            let (status, body) = self.send(Req::get(&uri).token(token)).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            if !matches!(body["state"].as_str(), Some("queued" | "running")) {
+                return body;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        panic!("task {id} did not finish");
+    }
+
+    pub async fn wait_done(&self, token: &str, id: impl std::fmt::Display) -> Value {
+        let body = self.wait_task(token, id).await;
+        assert_eq!(body["state"], "done", "{body}");
+        body
+    }
+
+    pub async fn recover_tasks(&self) {
+        let state = self.state.clone();
+        self.state
+            .scheduler()
+            .recover(|row| neo_server::http::rebuild_task(&state, row))
+            .await
+            .unwrap();
+    }
+
+    pub async fn works_page(&self, token: &str, query: &str) -> Value {
+        let (status, body) = self
+            .send(Req::get(&format!("/api/works{query}")).token(token))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{query}: {body}");
+        assert_same_shape_with_nullable(
+            &body,
+            &sample("works-page.json"),
+            "works",
+            WORK_PAGE_NULLABLE,
+        );
+        body
+    }
+
+    pub async fn start_scan(&self, token: &str, root: &str) -> (StatusCode, Value) {
+        self.send(
+            Req::post("/api/admin/scan")
+                .token(token)
+                .json(serde_json::json!({"root": root})),
+        )
+        .await
+    }
+}
+
+pub fn work_ids(body: &Value) -> Vec<i64> {
+    body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w["id"].as_i64().unwrap())
+        .collect()
+}
+
+pub fn ffmpeg_audio(path: &std::path::Path, graph: &str, extra: &[&str]) {
+    let status = std::process::Command::new("ffmpeg")
+        .args(["-nostdin", "-loglevel", "error", "-f", "lavfi", "-i"])
+        .arg(graph)
+        .args(extra)
+        .arg("-y")
+        .arg(path)
+        .status()
+        .expect("ffmpeg must be on PATH for these tests");
+    assert!(status.success());
+}
+
+pub fn ffmpeg_video(path: &std::path::Path, seconds: u32, codecs: &[&str]) {
+    let status = std::process::Command::new("ffmpeg")
+        .args([
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+        ])
+        .arg(format!("testsrc=size=320x240:rate=25:duration={seconds}"))
+        .args(["-f", "lavfi", "-i"])
+        .arg(format!("sine=duration={seconds}"))
+        .args(codecs)
+        .arg("-y")
+        .arg(path)
+        .status()
+        .expect("ffmpeg must be on PATH for these tests");
+    assert!(status.success());
+}
+
+pub fn file_size_mtime(path: &std::path::Path) -> (u64, u128) {
+    let meta = std::fs::metadata(path).unwrap();
+    let mtime = meta
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
+    (meta.len(), mtime)
+}
+
+/// Seeds `lib` with a generated `01.wav`, a text file, and a missing audio
+/// track. Returns alice's token.
+pub async fn seed_audio_library(app: App, graph: &str, extra: &[&str]) -> (App, String) {
+    app.user("admin", true).await;
+    app.user("alice", false).await;
+    let dir = app.library().join("RJ001");
+    std::fs::create_dir_all(&dir).unwrap();
+    ffmpeg_audio(&dir.join("01.wav"), graph, extra);
+    std::fs::write(dir.join("readme.txt"), b"hello").unwrap();
+    let (size, mtime) = file_size_mtime(&dir.join("01.wav"));
+    app.exec(&format!(
+        "INSERT INTO roots (id, display_name) VALUES ('lib', 'Lib');
+         INSERT INTO works (id, code, title, metadata_src, created_at, updated_at)
+           VALUES (1, 'RJ000001', 'Work one', 'scan', 0, 0);
+         INSERT INTO work_locations (id, work_id, root_id, rel_path, display_path)
+           VALUES (1, 1, 'lib', CAST('RJ001' AS BLOB), 'RJ001');
+         INSERT INTO tracks (id, work_id, location_id, rel_path, display_path, sort_key, kind, size, mtime, missing_at) VALUES
+           (1, 1, 1, CAST('01.wav' AS BLOB), '01.wav', 'a', 'audio', {size}, {mtime}, NULL),
+           (2, 1, 1, CAST('readme.txt' AS BLOB), 'readme.txt', 'b', 'text', 5, 1000, NULL),
+           (3, 1, 1, CAST('gone.wav' AS BLOB), 'gone.wav', 'c', 'audio', 1, 1000, 1);"
+    ))
+    .await;
+    let token = app.login("alice").await;
+    (app, token)
+}
+
+pub async fn spawn_router(router: Router) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    addr
 }
 
 pub struct Req {

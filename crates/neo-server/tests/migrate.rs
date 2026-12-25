@@ -1,5 +1,7 @@
 //! `kikoeru-neo migrate` driven by scripted answers, and as a process.
 
+mod legacy_support;
+
 use std::{
     collections::VecDeque,
     fs,
@@ -7,8 +9,8 @@ use std::{
     process::Command,
 };
 
+use legacy_support::{create_old_db, open_neo_db};
 use neo_server::{cli::MigrateArgs, migrate_cmd};
-use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use tokio_util::sync::CancellationToken;
 
 const OLD: &str = include_str!("fixtures/legacy_0614.sql");
@@ -52,18 +54,8 @@ impl migrate_cmd::Prompt for Script {
 
 async fn old_install(dir: &Path) -> PathBuf {
     let old = dir.join("old");
-    fs::create_dir_all(old.join("sqlite")).unwrap();
     fs::create_dir_all(old.join("covers")).unwrap();
-    let pool = SqlitePoolOptions::new()
-        .connect_with(
-            SqliteConnectOptions::new()
-                .filename(old.join("sqlite/db.sqlite3"))
-                .create_if_missing(true),
-        )
-        .await
-        .unwrap();
-    sqlx::raw_sql(OLD).execute(&pool).await.unwrap();
-    pool.close().await;
+    create_old_db(&old, OLD).await;
     old
 }
 
@@ -117,14 +109,7 @@ async fn asks_its_way_through_a_full_import() {
         "the skipped user is named: {:?}",
         script.said
     );
-    let db = SqlitePoolOptions::new()
-        .connect_with(
-            SqliteConnectOptions::new()
-                .filename(target.join("neo.sqlite3"))
-                .read_only(true),
-        )
-        .await
-        .unwrap();
+    let db = open_neo_db(&target, true).await;
     let with_password: Vec<String> =
         sqlx::query_scalar("SELECT name FROM users WHERE password_hash IS NOT NULL")
             .fetch_all(&db)

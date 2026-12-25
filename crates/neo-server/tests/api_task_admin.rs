@@ -5,18 +5,13 @@ mod common;
 
 use std::time::Duration;
 
-use axum::{
-    body::Body,
-    extract::ConnectInfo,
-    http::{Request, StatusCode, header},
-};
+use axum::http::{StatusCode, header};
 use common::*;
 use futures_util::FutureExt;
 use http_body_util::BodyExt;
 use neo_server::tasks::{Job, JobError, Lane, TaskSpec};
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
-use tower::ServiceExt;
 
 fn spec(key: &str) -> TaskSpec {
     TaskSpec {
@@ -331,17 +326,9 @@ async fn only_scans_can_move_to_the_front() {
 
 /// Reads SSE frames until the stream ends, with a deadline.
 async fn read_events(app: &App, token: &str, id: i64, after_first: impl FnOnce()) -> Vec<Value> {
-    let mut request = Request::builder()
-        .uri(format!("/api/tasks/{id}/events"))
-        .header(header::AUTHORIZATION, format!("Bearer {token}"))
-        .body(Body::empty())
-        .unwrap();
-    request
-        .extensions_mut()
-        .insert(ConnectInfo::<std::net::SocketAddr>(
-            "192.0.2.10:1".parse().unwrap(),
-        ));
-    let response = app.router.clone().oneshot(request).await.unwrap();
+    let response = app
+        .response(Req::get(&format!("/api/tasks/{id}/events")).token(token))
+        .await;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(
         response.headers()[header::CONTENT_TYPE],
@@ -461,26 +448,14 @@ async fn event_streams_are_limited() {
         .await
         .unwrap()
         .id;
-    let open = || {
-        let mut request = Request::builder()
-            .uri(format!("/api/tasks/{id}/events"))
-            .header(header::AUTHORIZATION, format!("Bearer {token}"))
-            .body(Body::empty())
-            .unwrap();
-        request
-            .extensions_mut()
-            .insert(ConnectInfo::<std::net::SocketAddr>(
-                "192.0.2.10:1".parse().unwrap(),
-            ));
-        app.router.clone().oneshot(request)
-    };
+    let open = || app.response(Req::get(&format!("/api/tasks/{id}/events")).token(&token));
     let mut streams = Vec::new();
     for _ in 0..neo_server::http::MAX_EVENT_STREAMS {
-        let response = open().await.unwrap();
+        let response = open().await;
         assert_eq!(response.status(), StatusCode::OK);
         streams.push(response);
     }
-    let response = open().await.unwrap();
+    let response = open().await;
     assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
     let body: Value =
         serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
@@ -488,7 +463,7 @@ async fn event_streams_are_limited() {
 
     // A closed stream frees its slot.
     streams.pop();
-    assert_eq!(open().await.unwrap().status(), StatusCode::OK);
+    assert_eq!(open().await.status(), StatusCode::OK);
 }
 
 #[tokio::test]

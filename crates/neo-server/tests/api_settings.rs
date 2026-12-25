@@ -23,22 +23,21 @@ use tokio::sync::Semaphore;
 /// Answers as DLsite. An HTTP proxy request carries the full URL, which
 /// axum routes by its path, so this is also the proxy.
 async fn fake_proxy() -> String {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = format!("http://{}", listener.local_addr().unwrap());
-    let app = Router::new()
-        .route("/", get(|| async { StatusCode::FORBIDDEN }))
-        .route(
-            "/maniax/api/=/product.json",
-            get(|| async {
-                Json(json!([{"product_name": "Through the proxy", "age_category": 1}]))
-            }),
-        )
-        .route(
-            "/maniax/product/info/ajax",
-            get(|| async { Json(json!({})) }),
-        );
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    address
+    spawn_router(
+        Router::new()
+            .route("/", get(|| async { StatusCode::FORBIDDEN }))
+            .route(
+                "/maniax/api/=/product.json",
+                get(|| async {
+                    Json(json!([{"product_name": "Through the proxy", "age_category": 1}]))
+                }),
+            )
+            .route(
+                "/maniax/product/info/ajax",
+                get(|| async { Json(json!({})) }),
+            ),
+    )
+    .await
 }
 
 async fn setup(metadata: bool) -> (App, String) {
