@@ -48,9 +48,7 @@ pub async fn get(
     CurrentUser(user): CurrentUser,
     ApiPath(id): ApiPath<i64>,
 ) -> Result<Json<TaskSnapshot>, HttpError> {
-    let row = state
-        .scheduler()
-        .get(id)
+    let (row, position) = fetch_snapshot_row(state.scheduler(), id)
         .await?
         .ok_or_else(HttpError::not_found)?;
     let visible = user.is_admin
@@ -59,20 +57,73 @@ pub async fn get(
     if !visible {
         return Err(HttpError::not_found());
     }
-    snapshot(row, state.scheduler()).map(Json)
+    snapshot_at(row, position).map(Json)
 }
 
-/// Where a queued scan stands in the scan lane. A cancelled scan may wait in
-/// the queue a moment after its row ended, and gets no position.
-fn queue_position(row: &TaskRow, scheduler: &Scheduler) -> Option<usize> {
-    (row.state == "queued")
-        .then(|| scheduler.queue_position(row.id))
-        .flatten()
+/// Reads a task row paired with a consistent `queue_position`.
+///
+/// A queued scan enters `ScanQueue` under `scan_admission` and only leaves
+/// `ScanQueue` after its DB row transitions out of `queued`. Reading the queue
+/// position before the DB query and reconciling any rare miss prevents racing
+/// snapshots from emitting `{ kind: "scan", state: "queued", queue_position: null }`.
+async fn fetch_snapshot_row(
+    scheduler: &Scheduler,
+    id: i64,
+) -> Result<Option<(TaskRow, Option<usize>)>, sqlx::Error> {
+    let pos_before = scheduler.queue_position(id);
+    let Some(row) = scheduler.get(id).await? else {
+        return Ok(None);
+    };
+    reconcile_row(scheduler, row, pos_before).await
 }
 
-fn snapshot(row: TaskRow, scheduler: &Scheduler) -> Result<TaskSnapshot, HttpError> {
-    let position = queue_position(&row, scheduler);
-    snapshot_at(row, position)
+async fn reconcile_row(
+    scheduler: &Scheduler,
+    row: TaskRow,
+    pos_before: Option<usize>,
+) -> Result<Option<(TaskRow, Option<usize>)>, sqlx::Error> {
+    if row.kind != "scan" || row.state != "queued" {
+        return Ok(Some((row, None)));
+    }
+    if let Some(pos) = scheduler.queue_position(row.id) {
+        return Ok(Some((row, Some(pos))));
+    }
+    if pos_before.is_some() {
+        // The scan was in `ScanQueue` before the DB read and left it right
+        // after transitioning its row out of `queued`; re-read the new state.
+        let Some(fresh) = scheduler.get(row.id).await? else {
+            return Ok(None);
+        };
+        if fresh.state != "queued" {
+            return Ok(Some((fresh, None)));
+        }
+        let pos = scheduler.queue_position(fresh.id).or_else(|| {
+            if scheduler.is_shutting_down() {
+                None
+            } else {
+                pos_before
+            }
+        });
+        return Ok(Some((fresh, pos)));
+    }
+    if !scheduler.is_shutting_down() {
+        // Wait for any in-flight scan enqueue/recovery to join `ScanQueue`.
+        scheduler.sync_scan_queue().await;
+        if let Some(pos) = scheduler.queue_position(row.id) {
+            return Ok(Some((row, Some(pos))));
+        }
+        // The scan may have both joined and already transitioned out of
+        // `queued` since the initial read.
+        let Some(fresh) = scheduler.get(row.id).await? else {
+            return Ok(None);
+        };
+        if fresh.state != "queued" {
+            return Ok(Some((fresh, None)));
+        }
+        let pos = scheduler.queue_position(fresh.id);
+        return Ok(Some((fresh, pos)));
+    }
+    Ok(Some((row, None)))
 }
 
 fn snapshot_at(row: TaskRow, position: Option<usize>) -> Result<TaskSnapshot, HttpError> {
@@ -152,6 +203,8 @@ pub async fn list(
     let filter = one_of("state", params.state.as_deref(), &STATES)?;
     let exclude_kind = one_of("exclude_kind", params.exclude_kind.as_deref(), &KINDS)?;
     let db = state.db();
+    let scheduler = state.scheduler();
+    let positions_before = scheduler.scan_positions();
     let total = task_db::count(db, filter, exclude_kind).await?;
     let rows = task_db::list(
         db,
@@ -161,10 +214,32 @@ pub async fn list(
         u64::from(page - 1) * u64::from(page_size),
     )
     .await?;
-    let items = rows
-        .into_iter()
-        .map(|row| snapshot(row, state.scheduler()))
-        .collect::<Result<_, _>>()?;
+    let mut items = Vec::with_capacity(rows.len());
+    for row in rows {
+        if row.kind == "scan" && row.state == "queued" {
+            if let Some(pos) = scheduler.queue_position(row.id) {
+                items.push(snapshot_at(row, Some(pos))?);
+                continue;
+            }
+            if let Some(&pos) = positions_before.get(&row.id) {
+                if filter == Some("queued") {
+                    items.push(snapshot_at(row, Some(pos))?);
+                    continue;
+                }
+                if let Some((fresh, fresh_pos)) = reconcile_row(scheduler, row, Some(pos)).await? {
+                    items.push(snapshot_at(fresh, fresh_pos)?);
+                }
+                continue;
+            }
+            if let Some((fresh, fresh_pos)) = reconcile_row(scheduler, row, None).await?
+                && filter.is_none_or(|wanted| fresh.state == wanted)
+            {
+                items.push(snapshot_at(fresh, fresh_pos)?);
+            }
+            continue;
+        }
+        items.push(snapshot_at(row, None)?);
+    }
     Ok(Json(Page {
         items,
         page,
@@ -227,9 +302,7 @@ pub async fn events(
     AdminUser(_): AdminUser,
     ApiPath(id): ApiPath<i64>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, HttpError> {
-    let first = state
-        .scheduler()
-        .get(id)
+    let first = fetch_snapshot_row(state.scheduler(), id)
         .await?
         .ok_or_else(HttpError::not_found)?;
     let slot = state.event_streams().try_acquire_owned().map_err(|_| {
@@ -246,7 +319,7 @@ pub async fn events(
         id: i64,
         /// The last row sent, with the queue position it was sent with.
         last: Option<(TaskRow, Option<usize>)>,
-        next: Option<TaskRow>,
+        next: Option<(TaskRow, Option<usize>)>,
         done: bool,
     }
     let start = Watch {
@@ -262,8 +335,8 @@ pub async fn events(
             return None;
         }
         loop {
-            let row = match w.next.take() {
-                Some(row) => row,
+            let (row, position) = match w.next.take() {
+                Some(pair) => pair,
                 None => {
                     // A queued task stays queued through shutdown, so the
                     // stream would otherwise keep the connection drain open.
@@ -271,8 +344,8 @@ pub async fn events(
                         () = tokio::time::sleep(EVENT_POLL) => {}
                         () = w.state.scheduler().shutting_down() => return None,
                     }
-                    match w.state.scheduler().get(w.id).await {
-                        Ok(Some(row)) => row,
+                    match fetch_snapshot_row(w.state.scheduler(), w.id).await {
+                        Ok(Some(pair)) => pair,
                         // The task row is gone or the database failed: end
                         // the stream rather than spin.
                         Ok(None) | Err(_) => return None,
@@ -281,7 +354,6 @@ pub async fn events(
             };
             // A queued scan moves up when one ahead of it starts, ends or is
             // moved behind it, none of which touches its own row.
-            let position = queue_position(&row, w.state.scheduler());
             let changed = w.last.as_ref().is_none_or(|(last, last_position)| {
                 (
                     &last.state,

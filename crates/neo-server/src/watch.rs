@@ -27,6 +27,10 @@ use crate::{autoscan, http::AppState, scan};
 pub(crate) const QUIET: Duration = Duration::from_secs(10);
 /// How often a running scan is checked for having ended.
 const RUNNING_RECHECK: Duration = Duration::from_secs(2);
+/// Initial and maximum backoff when checking for a running scan hits a
+/// transient database error.
+const DB_RETRY_INITIAL: Duration = Duration::from_millis(200);
+const DB_RETRY_MAX: Duration = Duration::from_secs(30);
 /// Events only say that something changed, so a full channel loses
 /// nothing that matters.
 const EVENT_BUFFER: usize = 64;
@@ -35,39 +39,75 @@ const EVENT_BUFFER: usize = 64;
 /// example a root directory that was removed and comes back.
 const RETRY: Duration = Duration::from_secs(60);
 
+#[derive(Clone, Copy)]
+struct Timings {
+    quiet: Duration,
+    running_recheck: Duration,
+    db_retry_initial: Duration,
+}
+
 struct Watched {
     path: PathBuf,
     // Dropping the watcher stops its thread and closes the channel.
-    _watcher: RecommendedWatcher,
-    debounce: JoinHandle<()>,
+    watcher: Option<RecommendedWatcher>,
+    stop: CancellationToken,
+    debounce: Option<JoinHandle<()>>,
+}
+
+impl Watched {
+    async fn shutdown(mut self) {
+        self.stop.cancel();
+        self.watcher.take();
+        if let Some(debounce) = self.debounce.take() {
+            let _ = debounce.await;
+        }
+    }
 }
 
 impl Drop for Watched {
     fn drop(&mut self) {
-        self.debounce.abort();
+        self.stop.cancel();
+        if let Some(debounce) = self.debounce.take() {
+            debounce.abort();
+        }
     }
 }
 
 /// Keeps one watcher per local root with `watch` on, in step with the
 /// registry, until `stop` is cancelled.
 pub(crate) async fn run(state: AppState, stop: CancellationToken) {
-    run_with(state, stop, QUIET).await;
+    run_with_intervals(state, stop, QUIET, RUNNING_RECHECK, DB_RETRY_INITIAL).await;
 }
 
-async fn run_with(state: AppState, stop: CancellationToken, quiet: Duration) {
+/// Runs the directory watchers with custom debounce and polling intervals.
+/// Exposed for integration tests.
+#[doc(hidden)]
+pub async fn run_with_intervals(
+    state: AppState,
+    stop: CancellationToken,
+    quiet: Duration,
+    running_recheck: Duration,
+    db_retry_initial: Duration,
+) {
+    let timings = Timings {
+        quiet,
+        running_recheck,
+        db_retry_initial,
+    };
     let mut changed = state.automation().subscribe();
     let mut watchers: HashMap<String, Watched> = HashMap::new();
     let mut failing = HashSet::new();
     loop {
-        reconcile(&state, &mut watchers, &mut failing, quiet);
+        reconcile(&state, &mut watchers, &mut failing, &stop, timings);
         tokio::select! {
             () = stop.cancelled() => break,
             _ = changed.changed() => {}
             () = tokio::time::sleep(RETRY) => {}
         }
     }
-    for id in watchers.keys() {
-        state.automation().set_watching(id, false);
+    for (id, watched) in watchers {
+        state.automation().set_watching(&id, false);
+        watched.shutdown().await;
     }
 }
 
@@ -93,7 +133,8 @@ fn reconcile(
     state: &AppState,
     watchers: &mut HashMap<String, Watched>,
     failing: &mut HashSet<String>,
-    quiet: Duration,
+    stop: &CancellationToken,
+    timings: Timings,
 ) {
     let wanted = wanted(state);
     failing.retain(|id| wanted.contains_key(id));
@@ -116,7 +157,7 @@ fn reconcile(
         }
         let rescan = failing.contains(&id);
         let first_failure = !rescan;
-        match start(state, &id, &path, quiet, rescan) {
+        match start(state, &id, &path, stop.child_token(), timings, rescan) {
             Ok(watched) => {
                 tracing::info!(root = %id, "watching for file changes");
                 state.automation().set_watching(&id, true);
@@ -142,7 +183,8 @@ fn start(
     state: &AppState,
     id: &str,
     path: &Path,
-    quiet: Duration,
+    stop: CancellationToken,
+    timings: Timings,
     rescan: bool,
 ) -> notify::Result<Watched> {
     let (tx, rx) = mpsc::channel(EVENT_BUFFER);
@@ -175,10 +217,19 @@ fn start(
         let _ = tx.try_send(());
     })?;
     watcher.watch(path, RecursiveMode::Recursive)?;
+    let debounce_stop = stop.clone();
     Ok(Watched {
         path: path.to_owned(),
-        _watcher: watcher,
-        debounce: tokio::spawn(debounce(state.clone(), id.to_owned(), rx, failed, quiet)),
+        watcher: Some(watcher),
+        stop,
+        debounce: Some(tokio::spawn(debounce(
+            state.clone(),
+            id.to_owned(),
+            rx,
+            failed,
+            debounce_stop,
+            timings,
+        ))),
     })
 }
 
@@ -211,18 +262,27 @@ async fn debounce(
     id: String,
     mut rx: mpsc::Receiver<()>,
     failed: Arc<AtomicBool>,
-    quiet: Duration,
+    stop: CancellationToken,
+    timings: Timings,
 ) {
     loop {
-        if rx.recv().await.is_none() {
-            return;
+        tokio::select! {
+            () = stop.cancelled() => return,
+            event = rx.recv() => {
+                if event.is_none() {
+                    return;
+                }
+            }
         }
         loop {
             loop {
-                match tokio::time::timeout(quiet, rx.recv()).await {
-                    Err(_) => break,
-                    Ok(None) => return,
-                    Ok(Some(())) => {}
+                tokio::select! {
+                    () = stop.cancelled() => return,
+                    event = tokio::time::timeout(timings.quiet, rx.recv()) => match event {
+                        Err(_) => break,
+                        Ok(None) => return,
+                        Ok(Some(())) => {}
+                    }
                 }
             }
             if failed.load(Ordering::Relaxed) {
@@ -232,20 +292,44 @@ async fn debounce(
             }
             // A scan already walking the root may have passed the changed
             // directory, so the new one waits for it to end. A queued scan
-            // has not started and will see the change. Changes during the
-            // wait start the quiet period again.
+            // has not started and will see the change. Transient DB read errors
+            // retry with backoff instead of breaking out while a scan may still
+            // be running. Changes during the wait start the quiet period again.
             let mut changed_again = false;
+            let mut db_backoff = timings.db_retry_initial;
+            let key = scan::dedupe_key(&id);
             loop {
-                match db::tasks::active_state(state.db(), &scan::dedupe_key(&id)).await {
-                    Ok(Some(task_state)) if task_state == "running" => {}
-                    _ => break,
-                }
-                match tokio::time::timeout(RUNNING_RECHECK, rx.recv()).await {
-                    Err(_) => {}
-                    Ok(None) => return,
-                    Ok(Some(())) => {
-                        changed_again = true;
-                        break;
+                let check = tokio::select! {
+                    () = stop.cancelled() => return,
+                    res = db::tasks::active_state(state.db(), &key) => res,
+                };
+                let wait = match check {
+                    Ok(Some(task_state)) if task_state == "running" => {
+                        db_backoff = timings.db_retry_initial;
+                        timings.running_recheck
+                    }
+                    Ok(_) => break,
+                    Err(error) => {
+                        tracing::warn!(
+                            root = %id,
+                            %error,
+                            retry_in = ?db_backoff,
+                            "cannot check whether a scan is running, retrying"
+                        );
+                        let wait = db_backoff;
+                        db_backoff = (db_backoff * 2).min(DB_RETRY_MAX);
+                        wait
+                    }
+                };
+                tokio::select! {
+                    () = stop.cancelled() => return,
+                    event = tokio::time::timeout(wait, rx.recv()) => match event {
+                        Err(_) => {}
+                        Ok(None) => return,
+                        Ok(Some(())) => {
+                            changed_again = true;
+                            break;
+                        }
                     }
                 }
             }
@@ -253,7 +337,11 @@ async fn debounce(
                 break;
             }
         }
-        match autoscan::queue_scan(&state, &id).await {
+        let queued = tokio::select! {
+            () = stop.cancelled() => return,
+            res = autoscan::queue_scan(&state, &id) => res,
+        };
+        match queued {
             Ok(Some(task)) => tracing::info!(root = %id, task, "files changed, queued a scan"),
             Ok(None) => {}
             Err(e) => tracing::warn!(root = %id, "cannot queue a scan after file changes: {e:#}"),
@@ -277,6 +365,10 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+    }
+
+    async fn run_with(state: AppState, stop: CancellationToken, quiet: Duration) {
+        run_with_intervals(state, stop, quiet, RUNNING_RECHECK, DB_RETRY_INITIAL).await;
     }
 
     fn watched(path: &Path, watch: bool) -> RootSettings {
