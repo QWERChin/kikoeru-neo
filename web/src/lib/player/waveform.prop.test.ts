@@ -91,11 +91,24 @@ describe('waveform properties (commit 16aa39b2)', () => {
 				const expectedBottom = Math.round((height - BAR_WIDTH_PX / 2) * 100) / 100;
 				const tallest = bars.filter((b) => Math.abs(b.yTop - expectedTop) < 0.02);
 				expect(tallest.length).toBeGreaterThanOrEqual(1);
+				let allFinite = true;
+				let maxBottomErr = 0;
+				let minYTop = Infinity;
+				let maxYTop = -Infinity;
 				for (const bar of bars) {
-					expect(bar.yBottom).toBeCloseTo(expectedBottom, 2);
-					expect(bar.yTop).toBeGreaterThanOrEqual(expectedTop - 0.02);
-					expect(bar.yTop).toBeLessThanOrEqual(expectedBottom + 0.02);
+					if (!Number.isFinite(bar.yBottom) || !Number.isFinite(bar.yTop)) {
+						allFinite = false;
+						continue;
+					}
+					const bottomErr = Math.abs(bar.yBottom - expectedBottom);
+					if (bottomErr > maxBottomErr) maxBottomErr = bottomErr;
+					if (bar.yTop < minYTop) minYTop = bar.yTop;
+					if (bar.yTop > maxYTop) maxYTop = bar.yTop;
 				}
+				expect(allFinite).toBe(true);
+				expect(maxBottomErr).toBeLessThan(0.005);
+				expect(minYTop).toBeGreaterThanOrEqual(expectedTop - 0.02);
+				expect(maxYTop).toBeLessThanOrEqual(expectedBottom + 0.02);
 
 				const meanX = tallest.reduce((sum, b) => sum + b.x, 0) / tallest.length;
 				const expectedFraction = (peakIndex + 0.5) / WAVEFORM_PEAKS;
