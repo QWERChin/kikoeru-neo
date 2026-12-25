@@ -5,7 +5,7 @@
 
 use std::time::Duration;
 
-use neo_core::date::is_calendar_date;
+use neo_core::{date::is_calendar_date, dto::Id};
 use reqwest::{ClientBuilder, StatusCode, header};
 use serde_json::Value;
 use tokio::{sync::Mutex, time::Instant};
@@ -14,8 +14,8 @@ use url::Url;
 use super::{
     Circle, MetadataError, MetadataProvider, MetadataSource, RawTag, WorkMetadata,
     proxy::{
-        self, PacedClient, ProxyChoice, StatusAction, client_builder, limited_redirects,
-        non_empty_array, parse_names,
+        self, MAX_COVER_BYTES, MAX_METADATA_BYTES, PacedClient, ProxyChoice, StatusAction,
+        client_builder, limited_redirects, non_empty_array, parse_names,
     },
 };
 
@@ -135,10 +135,11 @@ impl AsmrOneProvider {
         ))
     }
 
-    async fn get(&self, url: Url) -> Result<Vec<u8>, MetadataError> {
+    async fn get(&self, url: Url, max_bytes: usize) -> Result<Vec<u8>, MetadataError> {
         self.client
             .get_bytes(
                 url,
+                max_bytes,
                 |req| req.header(header::COOKIE, LOCALE_COOKIE),
                 |_, resp| match resp.status() {
                     StatusCode::NOT_FOUND => StatusAction::NotFound,
@@ -189,7 +190,7 @@ impl MetadataProvider for AsmrOneProvider {
         let url = mirror
             .join(&format!("api/workInfo/{number}"))
             .map_err(|e| MetadataError::Unavailable(e.to_string()))?;
-        let body = self.get(url.clone()).await?;
+        let body = self.get(url.clone(), MAX_METADATA_BYTES).await?;
         let info: Value = serde_json::from_slice(&body)
             .map_err(|e| MetadataError::Unavailable(format!("{url}: {e}")))?;
         if !same_work(&info, number) {
@@ -205,7 +206,7 @@ impl MetadataProvider for AsmrOneProvider {
             tracing::warn!(%url, "refusing a cover outside the asmr.one mirrors");
             return Err(MetadataError::NotFound);
         }
-        self.get(url.clone()).await
+        self.get(url.clone(), MAX_COVER_BYTES).await
     }
 
     /// The chosen mirror goes too: the one that answered before may not be
@@ -242,7 +243,7 @@ fn parse_work_info(info: &Value, mirror: &Url) -> Option<WorkMetadata> {
         .or_else(|| {
             info.get("circle_id")
                 .and_then(Value::as_i64)
-                .filter(|n| *n > 0)
+                .filter(|&n| Id::try_from(n).is_ok())
         });
     let circle = circle_id.map(|id| Circle {
         id,
@@ -292,7 +293,10 @@ fn parse_work_info(info: &Value, mirror: &Url) -> Option<WorkMetadata> {
         dl_count: info.get("dl_count").and_then(Value::as_i64),
         price: info.get("price").and_then(Value::as_i64),
         rate_average: info.get("rate_average_2dp").and_then(Value::as_f64),
-        rate_count: info.get("rate_count").and_then(Value::as_i64),
+        rate_count: info
+            .get("rate_count")
+            .and_then(Value::as_i64)
+            .filter(|&n| u32::try_from(n).is_ok()),
         rank: non_empty_array(info, "rank"),
         rate_count_detail: non_empty_array(info, "rate_count_detail"),
         cover_url,

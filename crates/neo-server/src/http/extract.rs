@@ -147,6 +147,10 @@ fn query_token(parts: &Parts) -> Option<String> {
 /// tried first.
 pub const COVER_COOKIES: [&str; 2] = ["__Secure-kikoeru-media", "kikoeru-media"];
 
+/// Cap how many values of each cover cookie are inspected per request so
+/// repeated or forged cookies cannot amplify JWT verification and DB lookups.
+const MAX_COVER_COOKIES_PER_NAME: usize = 2;
+
 /// [`MediaUser`] for covers, which also takes the media token from the
 /// [`COVER_COOKIES`]. An `<img>` URL with the token in it changes
 /// whenever the token is renewed, every six hours, and the browser then
@@ -167,11 +171,17 @@ impl FromRequestParts<AppState> for CoverUser {
         } else {
             // A stale cookie from the other scheme may sit next to a fresh
             // one. A revoked token still has a valid signature, so each is
-            // checked against the user table before the next is tried.
-            let candidates: Vec<&str> = COVER_COOKIES
-                .iter()
-                .flat_map(|name| cookies(parts, name))
-                .collect();
+            // checked against the user table before the next is tried, with a
+            // strict per-name cap and deduplication to bound work per request.
+            let mut candidates: Vec<&str> =
+                Vec::with_capacity(COVER_COOKIES.len() * MAX_COVER_COOKIES_PER_NAME);
+            for name in COVER_COOKIES {
+                for token in cookies(parts, name).take(MAX_COVER_COOKIES_PER_NAME) {
+                    if !token.is_empty() && !candidates.contains(&token) {
+                        candidates.push(token);
+                    }
+                }
+            }
             for token in candidates {
                 if let Some(claims) = state.tokens().verify(token, Audience::Media) {
                     match current_user(state, claims).await {

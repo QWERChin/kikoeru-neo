@@ -6,7 +6,7 @@
 
 use std::time::Duration;
 
-use neo_core::date::is_calendar_date;
+use neo_core::{date::is_calendar_date, dto::Id};
 use reqwest::{ClientBuilder, StatusCode};
 use serde_json::Value;
 use tokio::time::Instant;
@@ -15,8 +15,8 @@ use url::Url;
 use super::{
     Circle, MetadataError, MetadataProvider, MetadataSource, RawTag, WorkMetadata,
     proxy::{
-        self, PacedClient, ProxyChoice, Reachable, StatusAction, client_builder, limited_redirects,
-        non_empty_array, parse_names,
+        self, MAX_COVER_BYTES, MAX_METADATA_BYTES, PacedClient, ProxyChoice, Reachable,
+        StatusAction, client_builder, limited_redirects, non_empty_array, parse_names,
     },
 };
 
@@ -87,9 +87,14 @@ impl DlsiteProvider {
     }
 
     async fn get(&self, url: Url, kind: Fetched) -> Result<Vec<u8>, MetadataError> {
+        let max_bytes = match kind {
+            Fetched::Api => MAX_METADATA_BYTES,
+            Fetched::Cover => MAX_COVER_BYTES,
+        };
         self.client
             .get_bytes(
                 url,
+                max_bytes,
                 |req| req,
                 |url, resp| match resp.status() {
                     StatusCode::NOT_FOUND => StatusAction::NotFound,
@@ -212,29 +217,37 @@ impl MetadataProvider for DlsiteProvider {
         })
     }
 
-    /// The base's origin, or an extra host on its default port. The port
-    /// counts too, so another service on the same host is not DLsite.
+    /// The base's origin, or an extra host on the same scheme and default
+    /// port. Scheme and port count too, so another service on the same host
+    /// or a protocol downgrade is not DLsite.
     fn serves(&self, url: &Url) -> bool {
-        if !matches!(url.scheme(), "https" | "http") {
-            return false;
-        }
-        let base = &self.config.base;
-        let on_base = url.host_str() == base.host_str()
-            && url.port_or_known_default() == base.port_or_known_default();
-        on_base
-            || (url.port().is_none()
-                && url
-                    .host_str()
-                    .is_some_and(|h| self.config.hosts.iter().any(|a| a == h)))
+        serves_url(&self.config.base, &self.config.hosts, url)
     }
 }
 
+/// Shared origin boundary for [`DlsiteProvider::serves`] and the HTTP redirect
+/// policy, so redirects cannot cross to another port or scheme on an allowed
+/// host.
+fn serves_url(base: &Url, hosts: &[String], url: &Url) -> bool {
+    if !matches!(url.scheme(), "https" | "http") {
+        return false;
+    }
+    if url.origin() == base.origin() {
+        return true;
+    }
+    url.scheme() == base.scheme()
+        && url.port().is_none()
+        && url
+            .host_str()
+            .is_some_and(|h| hosts.iter().any(|a| a.eq_ignore_ascii_case(h)))
+}
+
 fn builder(config: &DlsiteConfig) -> ClientBuilder {
-    let mut allowed = config.hosts.clone();
-    allowed.extend(config.base.host_str().map(str::to_owned));
+    let base = config.base.clone();
+    let hosts = config.hosts.clone();
     client_builder(
         config.timeout,
-        limited_redirects(move |url| allowed.iter().any(|h| Some(h.as_str()) == url.host_str())),
+        limited_redirects(move |url| serves_url(&base, &hosts, url)),
     )
 }
 
@@ -246,13 +259,18 @@ fn truncate(s: &str) -> String {
 /// (`type * 10^9 + number`), so circles keep their imported IDs.
 pub(super) fn circle_id(maker_id: &str) -> Option<i64> {
     let kind = match maker_id.get(..2)? {
-        "RG" => 0,
+        "RG" => 0i64,
         "BG" => 1,
         "VG" => 2,
         _ => return None,
     };
     let number: i64 = maker_id.get(2..)?.parse().ok()?;
-    (number > 0).then_some(kind * 1_000_000_000 + number)
+    if number <= 0 {
+        return None;
+    }
+    kind.checked_mul(1_000_000_000)?
+        .checked_add(number)
+        .filter(|&id| Id::try_from(id).is_ok())
 }
 
 fn parse_product(p: &Value) -> Option<WorkMetadata> {
@@ -285,7 +303,10 @@ fn parse_product(p: &Value) -> Option<WorkMetadata> {
         .filter_map(|g| {
             Some(RawTag {
                 name: g.get("name")?.as_str()?.trim().to_owned(),
-                dlsite_id: g.get("id").and_then(Value::as_i64),
+                dlsite_id: g
+                    .get("id")
+                    .and_then(Value::as_i64)
+                    .filter(|&id| Id::try_from(id).is_ok()),
             })
         })
         .filter(|t| !t.name.is_empty())
@@ -330,7 +351,9 @@ fn apply_info(meta: &mut WorkMetadata, info: &Value) {
     };
     meta.dl_count = number("dl_count").or(meta.dl_count);
     meta.price = number("price").or(meta.price);
-    meta.rate_count = number("rate_count").or(meta.rate_count);
+    meta.rate_count = number("rate_count")
+        .filter(|&n| u32::try_from(n).is_ok())
+        .or(meta.rate_count);
     meta.rate_average = info
         .get("rate_average_2dp")
         .and_then(Value::as_f64)

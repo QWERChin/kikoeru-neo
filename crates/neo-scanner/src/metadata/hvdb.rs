@@ -10,7 +10,7 @@ use url::Url;
 use super::{
     MetadataError,
     asmr_one::work_number,
-    proxy::{self, PacedClient, ProxyChoice, StatusAction, client_builder},
+    proxy::{self, MAX_METADATA_BYTES, PacedClient, ProxyChoice, StatusAction, client_builder},
 };
 
 #[derive(Debug, Clone)]
@@ -90,6 +90,7 @@ impl HvdbProvider {
         self.client
             .get_bytes(
                 url,
+                MAX_METADATA_BYTES,
                 |req| req,
                 |_, resp| match resp.status() {
                     StatusCode::NOT_FOUND | StatusCode::INTERNAL_SERVER_ERROR => {
