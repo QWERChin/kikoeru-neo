@@ -20,6 +20,8 @@ class UserSettingsStore {
 	/** What the server last confirmed, which a failed save goes back to. */
 	#confirmed: Keyed | null = null;
 	#error = $state<{ key: string; message: string; from: 'load' | 'save' } | null>(null);
+	/** Session key whose initial load failed, so pageSize falls back instead of stalling at null. */
+	#loadFailed = $state<string | null>(null);
 	#loading: { key: string; promise: Promise<void> } | null = null;
 	#pending: Keyed | null = null;
 	#saving: Promise<void> | null = null;
@@ -40,7 +42,9 @@ class UserSettingsStore {
 	 */
 	get pageSize(): number | null {
 		if (this.known) return this.value.page_size;
-		const failed = this.#error?.key === session.key && this.#error.from === 'load';
+		const failed =
+			this.#loadFailed === session.key ||
+			(this.#error?.key === session.key && this.#error.from === 'load');
 		return failed ? DEFAULT_USER_SETTINGS.page_size : null;
 	}
 
@@ -60,10 +64,12 @@ class UserSettingsStore {
 				// A save that succeeded while this GET was out is newer than its answer.
 				if (this.#confirmed?.key !== key) this.#confirmed = { key, value };
 				if (this.#shown?.key !== key) this.#shown = { key, value };
+				if (this.#loadFailed === key) this.#loadFailed = null;
 				if (this.#error?.key === key && this.#error.from === 'load') this.#error = null;
 			})
 			.catch((e: unknown) => {
 				if (session.key !== key) return;
+				this.#loadFailed = key;
 				this.#error = { key, message: `播放设置没有读到：${message(e)}`, from: 'load' };
 			})
 			.finally(() => {
@@ -78,7 +84,8 @@ class UserSettingsStore {
 		const key = session.key;
 		if (key === null) return Promise.resolve();
 		this.#shown = { key, value: next };
-		this.#error = null;
+		// Keep an earlier load error until the server confirms a write.
+		if (this.#confirmed?.key === key) this.#error = null;
 		this.#pending = { key, value: next };
 		this.#saving ??= this.#drain().finally(() => (this.#saving = null));
 		return this.#saving;
@@ -104,6 +111,8 @@ class UserSettingsStore {
 				const saved = await putUserSettings(value);
 				if (session.key !== key) return;
 				this.#confirmed = { key, value: saved };
+				if (this.#loadFailed === key) this.#loadFailed = null;
+				if (this.#error?.key === key) this.#error = null;
 				if (!this.#pending) this.#shown = { key, value: saved };
 			} catch (e) {
 				if (session.key !== key) return;

@@ -6,6 +6,7 @@ export interface Cue {
 }
 
 const TIMING = /^\s*((?:\d+:)?\d{1,2}:\d{2}[.,]\d{1,3})\s+-->\s+((?:\d+:)?\d{1,2}:\d{2}[.,]\d{1,3})/;
+const NON_CUE_BLOCK = /^(?:WEBVTT|NOTE|STYLE|REGION)(?:[ \t]|$)/;
 
 function parseTimestamp(value: string): number {
 	const [clock, fraction = '0'] = value.replace(',', '.').split('.');
@@ -47,6 +48,7 @@ export function parseVtt(text: string): Cue[] {
 	const cues: Cue[] = [];
 	for (const block of blocks) {
 		const lines = block.replace(/^\n+/, '').split('\n');
+		if (NON_CUE_BLOCK.test(lines[0] ?? '')) continue;
 		const timingIndex = lines.findIndex((line) => line.includes('-->'));
 		if (timingIndex === -1 || timingIndex > 1) continue;
 		const match = TIMING.exec(lines[timingIndex] ?? '');

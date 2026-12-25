@@ -190,6 +190,7 @@ export class Player {
 			// Kept so a host that attaches after the load finished still gets it.
 			this.#source = { url, mimeType };
 			this.#awaitingSource = false;
+			this.#mediaPaused = true;
 			this.#clearStall();
 			this.#host?.setSource(url, mimeType);
 			// Every source, a recovered or fallback one included, starts at the
@@ -198,6 +199,11 @@ export class Player {
 		},
 		onState: (state) => {
 			this.load = state;
+			// A terminal error ends playback and stops any HLS stall-probe loop.
+			if (state.state === 'error' && !state.retrying) {
+				this.#clearStall();
+				this.#mediaPaused = true;
+			}
 		},
 		now: () => Date.now()
 	});
@@ -355,6 +361,7 @@ export class Player {
 	}
 
 	seekTo(seconds: number): void {
+		if (!Number.isFinite(seconds)) return;
 		const limit = this.duration > 0 ? this.duration : Infinity;
 		const target = Math.min(Math.max(0, seconds), limit);
 		if (this.#seeking) {
@@ -436,6 +443,10 @@ export class Player {
 		this.work = null;
 		this.#loader.cancel();
 		this.#clearStall();
+		this.#source = null;
+		this.#pendingSeek = null;
+		this.#awaitingSource = false;
+		this.#seeking = false;
 		this.#autoplay = false;
 		this.#host?.pause();
 		this.#host?.clearSource();
@@ -452,7 +463,7 @@ export class Player {
 
 	/** Clears the saved progress. Reports not yet sent for the work are dropped. */
 	async clearProgress(workId: number): Promise<void> {
-		if (this.isCurrentWork(workId)) this.stop();
+		if (this.isCurrentWork(workId)) this.stop({ report: false });
 		await this.reporter.clear(workId);
 	}
 
@@ -484,6 +495,7 @@ export class Player {
 	}
 
 	onPlay(): void {
+		if (this.#awaitingSource || !this.#source) return;
 		this.#mediaPaused = false;
 		this.#autoplay = true;
 		if (this.work) this.reporter.begin(this.work.id);
@@ -506,7 +518,14 @@ export class Player {
 	 * rejected for an expired token may never surface as an error.
 	 */
 	onWaiting(): void {
-		if (this.#awaitingSource || !this.#source || !isHlsType(this.#source.mimeType)) return;
+		if (
+			this.#awaitingSource ||
+			!this.#source ||
+			!isHlsType(this.#source.mimeType) ||
+			(this.load.state === 'error' && !this.load.retrying)
+		) {
+			return;
+		}
 		this.#clearStall();
 		this.#stalled = true;
 		const source = this.#source;
@@ -572,7 +591,8 @@ export class Player {
 	}
 
 	onError(): void {
-		if (this.#awaitingSource) return;
+		if (this.#awaitingSource || !this.#source) return;
+		this.#mediaPaused = true;
 		// Until the recovered source is in place, seeks are kept for it rather
 		// than sent to the element that just failed.
 		this.#seeking = true;
@@ -610,6 +630,7 @@ export class Player {
 		this.#pendingSeek = positionMs / 1000;
 		this.#source = null;
 		this.#awaitingSource = true;
+		this.#mediaPaused = true;
 		this.#clearStall();
 		this.#host?.pause();
 		this.#updateMetadata();
