@@ -1,12 +1,14 @@
 //! Loudness and waveform from the real ffmpeg on generated audio with a
 //! known level.
 
+mod common;
+
 use std::{
     path::{Path, PathBuf},
-    process::Command,
     time::Duration,
 };
 
+use common::{assert_empty_dir, cache_key, ffmpeg_lavfi};
 use neo_media::{
     AnalysisJob, CacheKey, Input, MediaError, TranscodeCache, WAVEFORM_BUCKETS, WAVEFORM_PARAMS,
     analyze,
@@ -16,35 +18,15 @@ use tokio_util::sync::CancellationToken;
 
 /// Writes a mono WAV from an ffmpeg lavfi source graph.
 fn generate(dir: &Path, name: &str, graph: &str) -> PathBuf {
-    let path = dir.join(name);
-    let status = Command::new("ffmpeg")
-        .args([
-            "-nostdin",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-f",
-            "lavfi",
-            "-i",
-        ])
-        .arg(graph)
-        .args(["-ac", "1", "-y"])
-        .arg(&path)
-        .status()
-        .expect("ffmpeg must be on PATH for these tests");
-    assert!(status.success());
-    path
+    ffmpeg_lavfi(dir, name, &[graph], &["-ac", "1"])
 }
 
 fn key(path: &Path) -> CacheKey {
-    CacheKey {
-        root_id: "local".into(),
-        source_version: 0,
-        path: path.file_name().unwrap().as_encoded_bytes().to_vec(),
-        size: std::fs::metadata(path).unwrap().len(),
-        mtime: Some(1_700_000_000_000),
-        params: WAVEFORM_PARAMS,
-    }
+    cache_key(
+        path.file_name().unwrap().as_encoded_bytes(),
+        std::fs::metadata(path).unwrap().len(),
+        WAVEFORM_PARAMS,
+    )
 }
 
 async fn run(
@@ -146,12 +128,7 @@ async fn a_published_waveform_is_in_the_cache_and_nothing_is_left_in_tmp() {
     let wav = generate(dir.path(), "tone.wav", "sine=frequency=440:duration=2");
     run(&cache, &wav, &CancellationToken::new()).await.unwrap();
     assert!(cache.lookup(&key(&wav)).unwrap().is_some());
-    assert_eq!(
-        std::fs::read_dir(dir.path().join("cache/tmp"))
-            .unwrap()
-            .count(),
-        0
-    );
+    assert_empty_dir(&dir.path().join("cache/tmp"));
 }
 
 #[tokio::test]
@@ -170,24 +147,12 @@ async fn a_cancelled_analysis_publishes_nothing() {
 async fn a_video_without_sound_is_silent_and_flat() {
     let dir = tempfile::tempdir().unwrap();
     let cache = TranscodeCache::open(&dir.path().join("cache"), u64::MAX, 0).unwrap();
-    let path = dir.path().join("mute.mkv");
-    let status = Command::new("ffmpeg")
-        .args([
-            "-nostdin",
-            "-loglevel",
-            "error",
-            "-f",
-            "lavfi",
-            "-i",
-            "testsrc=size=64x64:duration=1",
-            "-c:v",
-            "mpeg4",
-            "-y",
-        ])
-        .arg(&path)
-        .status()
-        .unwrap();
-    assert!(status.success());
+    let path = ffmpeg_lavfi(
+        dir.path(),
+        "mute.mkv",
+        &["testsrc=size=64x64:duration=1"],
+        &["-c:v", "mpeg4"],
+    );
     let (loudness, waveform) = run(&cache, &path, &CancellationToken::new()).await.unwrap();
     assert_eq!(loudness.integrated_lufs, None);
     assert_eq!(loudness.true_peak_dbtp, None);
