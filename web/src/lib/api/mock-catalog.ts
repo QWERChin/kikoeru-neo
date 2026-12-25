@@ -8,7 +8,8 @@ import historyPage from '../../../../contract/m3/history-page.json';
 import circles from '../../../../contract/m3/circles.json';
 import tags from '../../../../contract/m3/tags.json';
 import vas from '../../../../contract/m3/vas.json';
-import type { CircleRef, Page, Progress, TagRef, VaRef, WorkSummary } from './types';
+import type { ApiResponse } from './transport';
+import type { CircleRef, ErrorCode, ErrorResponse, Page, Progress, TagRef, VaRef, WorkSummary } from './types';
 import { WORK_SORTS, type WorkSort } from './query';
 
 export interface MockWork {
@@ -260,6 +261,10 @@ export function queryWorks(
 			a.summary.id - b.summary.id
 	};
 	return { ok: true, works: matched.sort(compare[sort]) };
+}
+
+export function mockError(status: number, code: ErrorCode, message: string): ApiResponse {
+	return { status, body: { error: { code, message } } satisfies ErrorResponse };
 }
 
 export { circles, tags, vas };

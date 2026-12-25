@@ -4,9 +4,9 @@
 import reviewSample from '../../../../contract/reviews/review.json';
 import reviewsPage from '../../../../contract/reviews/reviews-page.json';
 import type { ApiRequest, ApiResponse } from './transport';
-import type { ErrorCode, ErrorResponse, Review, ReviewInput, WorkSummary } from './types';
+import type { Review, ReviewInput, WorkSummary } from './types';
 import { MAX_REVIEW_CHARS, reviewLength, trimReviewText } from '../review-form';
-import { pageParams, paginate } from './mock-catalog';
+import { mockError as errorResponse, pageParams, paginate } from './mock-catalog';
 
 /** The text of the sample's review without a rating, which the page sample only lists. */
 export const MOCK_TEXT_ONLY_REVIEW = '旧版里写的短评，没有打分。';
@@ -27,10 +27,6 @@ function seed(): Map<number, Review> {
 
 const reviews = seed();
 let lastWrite = Math.max(...[...reviews.values()].map((r) => r.updated_at ?? 0));
-
-function errorResponse(status: number, code: ErrorCode, message: string): ApiResponse {
-	return { status, body: { error: { code, message } } satisfies ErrorResponse };
-}
 
 export function myReview(workId: number): Review | null {
 	return reviews.get(workId) ?? null;
