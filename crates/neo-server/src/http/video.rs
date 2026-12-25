@@ -1,7 +1,11 @@
 //! HLS for video: the playlist, signed per request, and its segments
 //! (contract "M6 接口").
 
-use std::sync::Arc;
+use std::{
+    collections::{HashMap, VecDeque},
+    path::PathBuf,
+    sync::{Arc, Mutex, OnceLock},
+};
 
 use axum::{
     body::Body,
@@ -11,16 +15,143 @@ use axum::{
 };
 use futures_util::StreamExt;
 use neo_core::dto::ErrorCode;
-use neo_media::{CachedFile, HlsMode, PLAYLIST, is_segment_name, sign_playlist};
+use neo_db::media::TrackFile;
+use neo_media::{CacheKey, CachedFile, HlsMode, PLAYLIST, is_segment_name, sign_playlist};
 use neo_storage::LocalFile;
 
 use super::{
     AppState, HttpError,
     extract::{ApiPath, ApiQuery, MediaUser, TokenParam, bearer_present},
-    media::{named, playable_track, serve_local},
+    media::{named, playable_track, root_path, serve_local},
     playback::{HLS_MIME, cache_key, open_source},
 };
 use crate::token::{self, Audience};
+
+const MAX_TRACKED_SETS: usize = 4096;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct TrackIdentity {
+    scope: Option<PathBuf>,
+    track_id: i64,
+    root_id: String,
+    source_version: i64,
+    location_path: Vec<u8>,
+    rel_path: Vec<u8>,
+}
+
+impl TrackIdentity {
+    fn new(state: &AppState, track: &TrackFile) -> Self {
+        Self {
+            scope: state.data_dir().ok().map(|d| d.root().to_path_buf()),
+            track_id: track.id,
+            root_id: track.root_id.clone(),
+            source_version: track.source_version,
+            location_path: track.location_path.clone(),
+            rel_path: track.rel_path.clone(),
+        }
+    }
+}
+
+/// Bounded registry of HLS digests bound to each track identity. Keeps
+/// previously-issued sets readable while the file or rendition changes without
+/// querying remote storage per segment, while refusing cross-track `{set}` IDs.
+#[derive(Default)]
+struct IssuedSets {
+    entries: HashMap<(TrackIdentity, String), u64>,
+    order: VecDeque<(u64, (TrackIdentity, String))>,
+    next_seq: u64,
+}
+
+impl IssuedSets {
+    fn record(&mut self, identity: TrackIdentity, digest: &str) {
+        let key = (identity, digest.to_owned());
+        if self.entries.contains_key(&key) {
+            return;
+        }
+        self.next_seq = self.next_seq.wrapping_add(1);
+        let seq = self.next_seq;
+        self.order.push_back((seq, key.clone()));
+        self.entries.insert(key, seq);
+        while self.entries.len() > MAX_TRACKED_SETS {
+            let Some((old_seq, old_key)) = self.order.pop_front() else {
+                break;
+            };
+            if self.entries.get(&old_key).copied() == Some(old_seq) {
+                self.entries.remove(&old_key);
+            }
+        }
+    }
+
+    fn contains(&self, identity: &TrackIdentity, digest: &str) -> bool {
+        self.entries
+            .contains_key(&(identity.clone(), digest.to_owned()))
+    }
+}
+
+fn issued_sets() -> &'static Mutex<IssuedSets> {
+    static SETS: OnceLock<Mutex<IssuedSets>> = OnceLock::new();
+    SETS.get_or_init(|| Mutex::new(IssuedSets::default()))
+}
+
+fn record_set(state: &AppState, track: &TrackFile, digest: &str) {
+    let identity = TrackIdentity::new(state, track);
+    issued_sets()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .record(identity, digest);
+}
+
+fn parse_set_digest(set: &str) -> Option<&str> {
+    let (digest, generation) = set.split_once('-')?;
+    let valid = digest.len() == 64
+        && digest
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        && !generation.is_empty()
+        && generation.bytes().all(|b| b.is_ascii_digit());
+    valid.then_some(digest)
+}
+
+async fn matches_track_set(
+    state: &AppState,
+    track: &TrackFile,
+    digest: &str,
+) -> Result<bool, HttpError> {
+    let identity = TrackIdentity::new(state, track);
+    if issued_sets()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&identity, digest)
+    {
+        return Ok(true);
+    }
+    if let Some(size) = track.size.and_then(|s| u64::try_from(s).ok()) {
+        let path = root_path(track)?.into_bytes();
+        for mode in [HlsMode::Transcode, HlsMode::Copy] {
+            let key = CacheKey {
+                root_id: track.root_id.clone(),
+                source_version: track.source_version,
+                path: path.clone(),
+                size,
+                mtime: track.mtime,
+                params: mode.params(),
+            };
+            if key.digest() == digest {
+                record_set(state, track, digest);
+                return Ok(true);
+            }
+        }
+    }
+    let opened = open_source(state, track).await?;
+    for mode in [HlsMode::Transcode, HlsMode::Copy] {
+        let key = cache_key(track, &opened, mode.params())?;
+        if key.digest() == digest {
+            record_set(state, track, digest);
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
 
 /// `GET/HEAD /api/tracks/{id}/hls/index.m3u8`.
 pub async fn playlist(
@@ -84,6 +215,12 @@ pub async fn segment(
         if track.kind != "video" {
             return Err(HttpError::not_found());
         }
+        let Some(digest) = parse_set_digest(&set) else {
+            return Err(not_ready());
+        };
+        if !matches_track_set(&state, &track, digest).await? {
+            return Err(HttpError::not_found());
+        }
         let segment = match state.media()?.cache.open_hls_segment(&set, &name) {
             Ok(Some(segment)) => segment,
             Ok(None) => return Err(not_ready()),
@@ -127,11 +264,14 @@ async fn published(state: &AppState, id: i64) -> Result<(String, CachedFile), Ht
     for mode in [HlsMode::Transcode, HlsMode::Copy] {
         let key = cache_key(&track, &opened, mode.params())?;
         if let Some(cached) = media.cache.lookup(&key).map_err(HttpError::internal)? {
-            let id = media
+            let set_id = media
                 .cache
                 .hls_set_id(&key, &cached)
                 .map_err(HttpError::internal)?;
-            return Ok((id, cached));
+            if let Some(digest) = parse_set_digest(&set_id) {
+                record_set(state, &track, digest);
+            }
+            return Ok((set_id, cached));
         }
     }
     Err(not_ready())

@@ -17,6 +17,11 @@ use super::MetadataError;
 
 /// How long a proxy check waits for DLsite's answer.
 pub const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
+/// Upper bound for remote JSON/HTML metadata answers.
+pub(super) const MAX_METADATA_BYTES: usize = 4 * 1024 * 1024;
+/// Upper bound for remote cover downloads, matching folder covers.
+pub(super) const MAX_COVER_BYTES: usize = super::MAX_FOLDER_IMAGE_BYTES as usize;
+const MAX_INITIAL_CAPACITY: usize = 64 * 1024;
 
 /// A proxy address that passed the contract's rules, in its normalised form.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -156,10 +161,12 @@ impl PacedClient {
         *last = Some(Instant::now());
     }
 
-    /// Paced GET with exponential backoff and optional `Retry-After` budget.
+    /// Paced GET with exponential backoff, bounded body reading, and optional
+    /// `Retry-After` budget.
     pub(super) async fn get_bytes(
         &self,
         url: Url,
+        max_bytes: usize,
         prepare: impl Fn(RequestBuilder) -> RequestBuilder,
         classify: impl Fn(&Url, &Response) -> StatusAction,
     ) -> Result<Vec<u8>, MetadataError> {
@@ -169,10 +176,17 @@ impl PacedClient {
         loop {
             self.pace().await;
             let (wait, error) = match prepare(self.get().get(url.clone())).send().await {
-                Ok(response) if response.status().is_success() => match response.bytes().await {
-                    Ok(body) => return Ok(body.to_vec()),
-                    Err(e) => (None, format!("{url}: {e}")),
-                },
+                Ok(response) if response.status().is_success() => {
+                    match read_limited(response, max_bytes).await {
+                        Ok(body) => return Ok(body),
+                        Err(ReadError::TooLarge) => {
+                            return Err(MetadataError::Unavailable(format!(
+                                "{url}: response exceeds {max_bytes} bytes"
+                            )));
+                        }
+                        Err(ReadError::Transport(e)) => (None, format!("{url}: {e}")),
+                    }
+                }
                 Ok(response) => {
                     let http_err = || format!("{url}: HTTP {}", response.status());
                     match classify(&url, &response) {
@@ -203,6 +217,32 @@ impl PacedClient {
             delay *= 2;
         }
     }
+}
+
+enum ReadError {
+    TooLarge,
+    Transport(reqwest::Error),
+}
+
+async fn read_limited(mut response: Response, max_bytes: usize) -> Result<Vec<u8>, ReadError> {
+    if response
+        .content_length()
+        .is_some_and(|len| len > max_bytes as u64)
+    {
+        return Err(ReadError::TooLarge);
+    }
+    let initial = response
+        .content_length()
+        .and_then(|len| usize::try_from(len).ok())
+        .map_or(0, |len| len.min(MAX_INITIAL_CAPACITY));
+    let mut body = Vec::with_capacity(initial);
+    while let Some(chunk) = response.chunk().await.map_err(ReadError::Transport)? {
+        if chunk.len() > max_bytes.saturating_sub(body.len()) {
+            return Err(ReadError::TooLarge);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 /// A source answered a proxy check.

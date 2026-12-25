@@ -102,7 +102,7 @@ impl Tokens {
         aud: Audience,
         now: u64,
     ) -> jsonwebtoken::errors::Result<Issued> {
-        let exp = now + aud.ttl().as_secs();
+        let exp = now.saturating_add(aud.ttl().as_secs());
         let claims = Claims {
             sub: user_id.to_string(),
             ver: token_version,
@@ -113,7 +113,7 @@ impl Tokens {
         let token = jsonwebtoken::encode(&Header::new(Algorithm::HS256), &claims, &self.encoding)?;
         Ok(Issued {
             token,
-            expires_at_ms: i64::try_from(exp).unwrap_or(i64::MAX / 1000) * 1000,
+            expires_at_ms: i64::try_from(exp).unwrap_or(i64::MAX).saturating_mul(1000),
         })
     }
 

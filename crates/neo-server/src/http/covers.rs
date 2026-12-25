@@ -13,7 +13,7 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use image::{ImageReader, codecs::jpeg::JpegEncoder, imageops::FilterType};
+use image::{ImageReader, Limits, codecs::jpeg::JpegEncoder, imageops::FilterType};
 use serde::Deserialize;
 
 use super::{
@@ -26,6 +26,10 @@ use crate::datadir::DataDir;
 
 pub const THUMB_WIDTH: u32 = 480;
 const THUMB_QUALITY: u8 = 85;
+/// Refuse decompression bombs before allocating a full pixel buffer, matching
+/// the limits enforced on folder cover imports.
+const MAX_IMAGE_SIDE: u32 = 16_384;
+const MAX_DECODE_BYTES: u64 = 256 * 1024 * 1024;
 
 /// A neutral square shown for works without a cover. The frontend draws
 /// its own placeholder too, but an `<img>` needs some image to show.
@@ -304,10 +308,13 @@ fn tmp_path(data_dir: &DataDir, id: i64, version: i64) -> PathBuf {
 /// Narrower images are re-encoded as they are, so every thumbnail is a
 /// JPEG of bounded size.
 fn render(original: fs::File) -> io::Result<Vec<u8>> {
-    let image = ImageReader::new(io::BufReader::new(original))
-        .with_guessed_format()?
-        .decode()
-        .map_err(io::Error::other)?;
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_SIDE);
+    limits.max_image_height = Some(MAX_IMAGE_SIDE);
+    limits.max_alloc = Some(MAX_DECODE_BYTES);
+    let mut reader = ImageReader::new(io::BufReader::new(original)).with_guessed_format()?;
+    reader.limits(limits);
+    let image = reader.decode().map_err(io::Error::other)?;
     let image = if image.width() > THUMB_WIDTH {
         image.resize(THUMB_WIDTH, u32::MAX, FilterType::Triangle)
     } else {
@@ -318,4 +325,69 @@ fn render(original: fs::File) -> io::Result<Vec<u8>> {
         .encode_image(&image.to_rgb8())
         .map_err(io::Error::other)?;
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut crc = !0u32;
+        for byte in bytes {
+            crc ^= u32::from(*byte);
+            for _ in 0..8 {
+                crc = if crc & 1 == 1 {
+                    (crc >> 1) ^ 0xedb8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    }
+
+    fn png_claiming(width: u32, height: u32) -> Vec<u8> {
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut chunk = |kind: &[u8], data: &[u8]| {
+            png.extend_from_slice(&u32::try_from(data.len()).unwrap().to_be_bytes());
+            let body = [kind, data].concat();
+            png.extend_from_slice(&body);
+            png.extend_from_slice(&crc32(&body).to_be_bytes());
+        };
+        let header = [
+            &width.to_be_bytes()[..],
+            &height.to_be_bytes(),
+            &[8, 2, 0, 0, 0],
+        ]
+        .concat();
+        chunk(b"IHDR", &header);
+        chunk(b"IDAT", &[0x78, 0x9c, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01]);
+        chunk(b"IEND", &[]);
+        png
+    }
+
+    #[test]
+    fn render_refuses_dimension_and_alloc_bombs_with_limits_error() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, w, h) in [
+            ("tall.png", 1, MAX_IMAGE_SIDE + 1),
+            (
+                "alloc.png",
+                MAX_IMAGE_SIDE,
+                u32::try_from(MAX_DECODE_BYTES / 3 / u64::from(MAX_IMAGE_SIDE)).unwrap() + 1,
+            ),
+        ] {
+            let path = dir.path().join(name);
+            fs::write(&path, png_claiming(w, h)).unwrap();
+            let err = render(fs::File::open(&path).unwrap()).unwrap_err();
+            let img_err = err
+                .get_ref()
+                .and_then(|e| e.downcast_ref::<image::ImageError>())
+                .unwrap_or_else(|| panic!("{name}: expected ImageError, got {err}"));
+            assert!(
+                matches!(img_err, image::ImageError::Limits(_)),
+                "{name}: expected Limits error before pixel allocation, got {img_err:?}"
+            );
+        }
+    }
 }

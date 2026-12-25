@@ -71,6 +71,9 @@ impl Tag {
     }
 }
 
+/// Maximum element nesting depth for WebDAV 207 Multi-Status responses.
+const MAX_XML_DEPTH: usize = 64;
+
 pub(crate) fn parse(body: &[u8]) -> Result<Vec<Member>, String> {
     let mut reader = Reader::from_reader(body);
     reader.config_mut().expand_empty_elements = true;
@@ -88,6 +91,9 @@ pub(crate) fn parse(body: &[u8]) -> Result<Vec<Member>, String> {
             .map_err(|e| format!("not XML: {e}"))?;
         match event {
             Event::Start(e) => {
+                if stack.len() >= MAX_XML_DEPTH {
+                    return Err("XML nesting is too deep".into());
+                }
                 let tag = Tag::from_local_name(e.local_name().as_ref().as_bytes());
                 match tag {
                     Tag::Multistatus => saw_multistatus = true,
