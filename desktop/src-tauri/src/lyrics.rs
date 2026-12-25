@@ -28,15 +28,27 @@ struct LinesState {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum WindowPhase {
-    /// No lyrics window exists and none is scheduled to reopen.
+    /// No lyrics window exists and none is scheduled to open or reopen.
     #[default]
     Closed,
+    /// `open(app, generation)` is running without holding `toggling`.
+    /// Subsequent toggles flip `desired_open`; when `open` finishes,
+    /// `finish_open_ok` either commits `Open` or transitions to `Destroying`
+    /// so the caller destroys the window outside the lock.
+    Opening { generation: u64, desired_open: bool },
     /// A lyrics window with this generation is open and live.
     Open { generation: u64 },
-    /// `destroy()` was requested for `generation` and `WindowEvent::Destroyed`
-    /// has not yet fired. `desired_open` tracks subsequent toggles so parity
-    /// converges once destruction completes.
-    Destroying { generation: u64, desired_open: bool },
+    /// `destroy()` is being dispatched or has been queued for `generation`,
+    /// awaiting `WindowEvent::Destroyed`. `desired_open` tracks subsequent
+    /// toggles so parity converges once destruction completes. `dispatching`
+    /// is true until `window.destroy()` returns, enabling rollback on error
+    /// while still letting synchronous/concurrent `on_destroyed` advance the
+    /// state machine immediately without deadlocking.
+    Destroying {
+        generation: u64,
+        desired_open: bool,
+        dispatching: bool,
+    },
     /// `WindowEvent::Destroyed` completed with `desired_open == true` and an
     /// off-event-loop task for `ticket` is scheduled to open the replacement.
     Reopening { ticket: u64, desired_open: bool },
@@ -61,33 +73,67 @@ impl ToggleState {
         self.next_id
     }
 
+    /// Transitions state immediately to a transient phase (`Opening` or
+    /// `Destroying`) before the caller releases `toggling` to invoke Tauri's
+    /// window APIs, preventing AB-BA deadlocks with `on_destroyed` on the OS
+    /// main thread.
     fn plan_toggle(&mut self, window_present: bool) -> ToggleStep {
         match self.phase {
             WindowPhase::Closed => {
                 let generation = self.alloc_id();
                 if window_present {
+                    self.phase = WindowPhase::Destroying {
+                        generation,
+                        desired_open: false,
+                        dispatching: true,
+                    };
                     ToggleStep::Destroy { generation }
                 } else {
+                    self.phase = WindowPhase::Opening {
+                        generation,
+                        desired_open: true,
+                    };
                     ToggleStep::Open { generation }
                 }
             }
+            WindowPhase::Opening {
+                generation,
+                desired_open,
+            } => {
+                self.phase = WindowPhase::Opening {
+                    generation,
+                    desired_open: !desired_open,
+                };
+                ToggleStep::Deferred
+            }
             WindowPhase::Open { generation } => {
                 if window_present {
+                    self.phase = WindowPhase::Destroying {
+                        generation,
+                        desired_open: false,
+                        dispatching: true,
+                    };
                     ToggleStep::Destroy { generation }
                 } else {
                     // The window was already removed from Tauri's registry
                     // (e.g. closed externally just before `on_destroyed` ran).
                     let generation = self.alloc_id();
+                    self.phase = WindowPhase::Opening {
+                        generation,
+                        desired_open: true,
+                    };
                     ToggleStep::Open { generation }
                 }
             }
             WindowPhase::Destroying {
                 generation,
                 desired_open,
+                dispatching,
             } => {
                 self.phase = WindowPhase::Destroying {
                     generation,
                     desired_open: !desired_open,
+                    dispatching,
                 };
                 ToggleStep::Deferred
             }
@@ -104,46 +150,132 @@ impl ToggleState {
         }
     }
 
-    fn commit_open(&mut self, generation: u64) {
-        self.phase = WindowPhase::Open { generation };
+    /// Reconciles after `open(app, generation)` succeeds outside the lock.
+    /// Returns `true` when `desired_open` flipped `false` during `Opening`
+    /// and the caller must destroy the newly built window outside the lock.
+    fn finish_open_ok(&mut self, generation: u64) -> bool {
+        match self.phase {
+            WindowPhase::Opening {
+                generation: current,
+                desired_open,
+            } if current == generation => {
+                if desired_open {
+                    self.phase = WindowPhase::Open { generation };
+                    false
+                } else {
+                    self.phase = WindowPhase::Destroying {
+                        generation,
+                        desired_open: false,
+                        dispatching: true,
+                    };
+                    true
+                }
+            }
+            // `on_destroyed(generation)` already observed the window closing
+            // before `finish_open_ok` re-acquired the lock.
+            _ => false,
+        }
     }
 
-    fn commit_destroy(&mut self, generation: u64) {
-        self.phase = WindowPhase::Destroying {
-            generation,
-            desired_open: false,
-        };
+    fn finish_open_err(&mut self, generation: u64) {
+        if matches!(
+            self.phase,
+            WindowPhase::Opening {
+                generation: current,
+                ..
+            } if current == generation
+        ) {
+            self.phase = WindowPhase::Closed;
+        }
     }
 
-    fn close_for_switch(&mut self, window_present: bool) -> bool {
+    fn finish_destroy_ok(&mut self, generation: u64) {
+        if let WindowPhase::Destroying {
+            generation: current,
+            desired_open,
+            dispatching: true,
+        } = self.phase
+            && current == generation
+        {
+            self.phase = WindowPhase::Destroying {
+                generation,
+                desired_open,
+                dispatching: false,
+            };
+        }
+    }
+
+    fn finish_destroy_err(&mut self, generation: u64) {
+        // Roll back only if `on_destroyed(generation)` has not already moved
+        // the state machine past this destroy attempt.
+        if matches!(
+            self.phase,
+            WindowPhase::Destroying {
+                generation: current,
+                dispatching: true,
+                ..
+            } if current == generation
+        ) {
+            self.phase = WindowPhase::Open { generation };
+        }
+    }
+
+    /// Transitions state for a mode-switch close. Returns `Some(generation)`
+    /// when the caller must invoke `window.destroy()` outside the lock.
+    fn plan_close_for_switch(&mut self, window_present: bool) -> Option<u64> {
         match self.phase {
             WindowPhase::Open { generation } => {
                 if window_present {
                     self.phase = WindowPhase::Destroying {
                         generation,
                         desired_open: false,
+                        dispatching: true,
                     };
-                    true
+                    Some(generation)
                 } else {
                     self.phase = WindowPhase::Closed;
-                    false
+                    None
                 }
             }
-            WindowPhase::Destroying { generation, .. } => {
-                self.phase = WindowPhase::Destroying {
+            WindowPhase::Opening { generation, .. } => {
+                self.phase = WindowPhase::Opening {
                     generation,
                     desired_open: false,
                 };
-                false
+                None
+            }
+            WindowPhase::Destroying {
+                generation,
+                dispatching,
+                ..
+            } => {
+                self.phase = WindowPhase::Destroying {
+                    generation,
+                    desired_open: false,
+                    dispatching,
+                };
+                None
             }
             WindowPhase::Reopening { ticket, .. } => {
                 self.phase = WindowPhase::Reopening {
                     ticket,
                     desired_open: false,
                 };
-                false
+                None
             }
-            WindowPhase::Closed => window_present,
+            WindowPhase::Closed => {
+                if window_present {
+                    let generation = self.alloc_id();
+                    self.phase = WindowPhase::Destroying {
+                        generation,
+                        desired_open: false,
+                        dispatching: true,
+                    };
+                    Some(generation)
+                } else {
+                    None
+                }
+            }
         }
     }
 
@@ -152,6 +284,7 @@ impl ToggleState {
             WindowPhase::Destroying {
                 generation: current,
                 desired_open,
+                ..
             } if current == generation => {
                 if desired_open {
                     let ticket = self.alloc_id();
@@ -167,6 +300,10 @@ impl ToggleState {
             }
             WindowPhase::Open {
                 generation: current,
+            }
+            | WindowPhase::Opening {
+                generation: current,
+                ..
             } if current == generation => {
                 self.phase = WindowPhase::Closed;
                 None
@@ -175,32 +312,27 @@ impl ToggleState {
         }
     }
 
-    fn begin_reopen(&mut self, ticket: u64) -> Option<u64> {
+    /// Transitions a scheduled reopen `ticket` into `Opening { generation }`
+    /// (returning `Some(generation)`) or `Closed` if cancelled first.
+    fn plan_reopen(&mut self, ticket: u64) -> Option<u64> {
         match self.phase {
             WindowPhase::Reopening {
                 ticket: current,
                 desired_open,
             } if current == ticket => {
                 if desired_open {
-                    Some(self.alloc_id())
+                    let generation = self.alloc_id();
+                    self.phase = WindowPhase::Opening {
+                        generation,
+                        desired_open: true,
+                    };
+                    Some(generation)
                 } else {
                     self.phase = WindowPhase::Closed;
                     None
                 }
             }
             _ => None,
-        }
-    }
-
-    fn abort_reopen(&mut self, ticket: u64) {
-        if matches!(
-            self.phase,
-            WindowPhase::Reopening {
-                ticket: current,
-                ..
-            } if current == ticket
-        ) {
-            self.phase = WindowPhase::Closed;
         }
     }
 }
@@ -215,13 +347,16 @@ pub struct Lyrics {
     /// Lock order: always `emitting` before `lines`; never combined with `toggling`.
     emitting: Mutex<()>,
     lines: Mutex<LinesState>,
-    /// Held from looking the window up until it is created, destroyed, or
-    /// updated in `ToggleState`. Tracks async `destroy()` completion so rapid
-    /// toggles converge to exact odd/even parity.
+    /// Serializes transitions of `ToggleState`. Never held across Tauri window
+    /// creation (`open`) or destruction (`window.destroy`) so `on_destroyed`
+    /// on the OS event loop can always acquire it without AB-BA deadlock.
     toggling: Mutex<ToggleState>,
 }
 
-fn open<R: Runtime>(app: &AppHandle<R>, generation: u64) -> Result<(), String> {
+fn open<R: Runtime>(
+    app: &AppHandle<R>,
+    generation: u64,
+) -> Result<tauri::WebviewWindow<R>, String> {
     let mut builder = WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App(PAGE.into()))
         .title("kikoeru-neo 桌面歌词")
         .inner_size(WIDTH, HEIGHT)
@@ -252,7 +387,51 @@ fn open<R: Runtime>(app: &AppHandle<R>, generation: u64) -> Result<(), String> {
             on_destroyed(&handle, generation);
         }
     });
-    Ok(())
+    Ok(window)
+}
+
+fn run_open<R: Runtime>(app: &AppHandle<R>, generation: u64) -> Result<(), String> {
+    match open(app, generation) {
+        Ok(window) => {
+            let needs_destroy = {
+                let lyrics = app.state::<Lyrics>();
+                let mut state = lyrics.toggling.lock().expect("lyrics mutex poisoned");
+                state.finish_open_ok(generation)
+            };
+            if needs_destroy {
+                run_destroy(app, window, generation)?;
+            }
+            Ok(())
+        }
+        Err(e) => {
+            let lyrics = app.state::<Lyrics>();
+            let mut state = lyrics.toggling.lock().expect("lyrics mutex poisoned");
+            state.finish_open_err(generation);
+            Err(e)
+        }
+    }
+}
+
+fn run_destroy<R: Runtime>(
+    app: &AppHandle<R>,
+    window: tauri::WebviewWindow<R>,
+    generation: u64,
+) -> Result<(), String> {
+    let result = window
+        .destroy()
+        .map_err(|e| format!("无法关闭桌面歌词：{e}"));
+    let lyrics = app.state::<Lyrics>();
+    let mut state = lyrics.toggling.lock().expect("lyrics mutex poisoned");
+    match result {
+        Ok(()) => {
+            state.finish_destroy_ok(generation);
+            Ok(())
+        }
+        Err(e) => {
+            state.finish_destroy_err(generation);
+            Err(e)
+        }
+    }
 }
 
 fn on_destroyed<R: Runtime>(app: &AppHandle<R>, generation: u64) {
@@ -274,21 +453,15 @@ fn on_destroyed<R: Runtime>(app: &AppHandle<R>, generation: u64) {
 }
 
 fn finish_reopen<R: Runtime>(app: &AppHandle<R>, ticket: u64) -> Result<(), String> {
-    let lyrics = app.state::<Lyrics>();
-    let mut state = lyrics.toggling.lock().expect("lyrics mutex poisoned");
-    let Some(generation) = state.begin_reopen(ticket) else {
+    let generation = {
+        let lyrics = app.state::<Lyrics>();
+        let mut state = lyrics.toggling.lock().expect("lyrics mutex poisoned");
+        state.plan_reopen(ticket)
+    };
+    let Some(generation) = generation else {
         return Ok(());
     };
-    match open(app, generation) {
-        Ok(()) => {
-            state.commit_open(generation);
-            Ok(())
-        }
-        Err(e) => {
-            state.abort_reopen(ticket);
-            Err(e)
-        }
-    }
+    run_open(app, generation)
 }
 
 /// Authorizes `window_label` as the sole playing window whose `lyrics_lines`
@@ -315,36 +488,47 @@ pub fn forget<R: Runtime>(app: &AppHandle<R>) {
 /// Closes the lyrics window during a mode switch and cancels any pending
 /// reopen so the lyrics lifecycle stays synchronized with `toggle()`.
 pub fn close<R: Runtime>(app: &AppHandle<R>) {
-    let lyrics = app.state::<Lyrics>();
-    let mut state = lyrics.toggling.lock().expect("lyrics mutex poisoned");
-    let window = app.get_webview_window(LABEL);
-    if state.close_for_switch(window.is_some())
-        && let Some(window) = window
-    {
-        let _ = window.destroy();
+    let destroy = {
+        let lyrics = app.state::<Lyrics>();
+        let mut state = lyrics.toggling.lock().expect("lyrics mutex poisoned");
+        let window = app.get_webview_window(LABEL);
+        state.plan_close_for_switch(window.is_some()).zip(window)
+    };
+    if let Some((generation, window)) = destroy {
+        let _ = run_destroy(app, window, generation);
     }
+}
+
+enum ToggleAction<R: Runtime> {
+    Open {
+        generation: u64,
+    },
+    Destroy {
+        generation: u64,
+        window: tauri::WebviewWindow<R>,
+    },
+    Deferred,
 }
 
 /// Opens the window, or closes it when it is open.
 pub fn toggle<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
-    let lyrics = app.state::<Lyrics>();
-    let mut state = lyrics.toggling.lock().expect("lyrics mutex poisoned");
-    let window = app.get_webview_window(LABEL);
-    match state.plan_toggle(window.is_some()) {
-        ToggleStep::Open { generation } => {
-            open(app, generation)?;
-            state.commit_open(generation);
-            Ok(())
+    let action = {
+        let lyrics = app.state::<Lyrics>();
+        let mut state = lyrics.toggling.lock().expect("lyrics mutex poisoned");
+        let window = app.get_webview_window(LABEL);
+        match state.plan_toggle(window.is_some()) {
+            ToggleStep::Open { generation } => ToggleAction::Open { generation },
+            ToggleStep::Destroy { generation } => ToggleAction::Destroy {
+                generation,
+                window: window.expect("destroy planned only when window is present"),
+            },
+            ToggleStep::Deferred => ToggleAction::Deferred,
         }
-        ToggleStep::Destroy { generation } => {
-            let window = window.expect("destroy planned only when window is present");
-            window
-                .destroy()
-                .map_err(|e| format!("无法关闭桌面歌词：{e}"))?;
-            state.commit_destroy(generation);
-            Ok(())
-        }
-        ToggleStep::Deferred => Ok(()),
+    };
+    match action {
+        ToggleAction::Open { generation } => run_open(app, generation),
+        ToggleAction::Destroy { generation, window } => run_destroy(app, window, generation),
+        ToggleAction::Deferred => Ok(()),
     }
 }
 
@@ -476,8 +660,10 @@ mod proptest_bugs {
     #[derive(Debug, Clone, Copy)]
     enum ToggleEvent {
         Toggle,
-        FinishDestroy,
-        FinishReopen,
+        FinishOpen,
+        FinishDestroyDispatch,
+        EventLoopDestroyed,
+        RunReopenTask,
         ExternalClose,
         ModeSwitchClose,
         StaleDestroyed(u64),
@@ -486,9 +672,11 @@ mod proptest_bugs {
 
     fn toggle_event_strategy() -> impl Strategy<Value = ToggleEvent> {
         prop_oneof![
-            4 => Just(ToggleEvent::Toggle),
-            3 => Just(ToggleEvent::FinishDestroy),
-            3 => Just(ToggleEvent::FinishReopen),
+            5 => Just(ToggleEvent::Toggle),
+            3 => Just(ToggleEvent::FinishOpen),
+            3 => Just(ToggleEvent::FinishDestroyDispatch),
+            3 => Just(ToggleEvent::EventLoopDestroyed),
+            3 => Just(ToggleEvent::RunReopenTask),
             1 => Just(ToggleEvent::ExternalClose),
             1 => Just(ToggleEvent::ModeSwitchClose),
             1 => (0u64..16).prop_map(ToggleEvent::StaleDestroyed),
@@ -552,18 +740,26 @@ mod proptest_bugs {
     fn inv_a1_triple_toggle_during_async_destroy_converges_to_open() {
         let mut state = ToggleState::default();
 
-        // Toggle #1: Closed -> Open(1)
+        // Toggle #1: Closed -> Opening(1, true) -> Open(1)
         let ToggleStep::Open { generation: g1 } = state.plan_toggle(false) else {
-            panic!("first toggle must open");
+            panic!("first toggle must plan open");
         };
-        state.commit_open(g1);
+        assert_eq!(
+            state.phase,
+            WindowPhase::Opening {
+                generation: g1,
+                desired_open: true,
+            }
+        );
+        assert!(!state.finish_open_ok(g1));
+        assert_eq!(state.phase, WindowPhase::Open { generation: g1 });
 
         // Toggle #2: Open(1) -> Destroying(1, desired_open = false)
         let ToggleStep::Destroy { generation } = state.plan_toggle(true) else {
-            panic!("second toggle must request destroy");
+            panic!("second toggle must plan destroy");
         };
         assert_eq!(generation, g1);
-        state.commit_destroy(g1);
+        state.finish_destroy_ok(g1);
 
         // Toggle #3 while window is STILL present in webview_windows():
         // must NOT send a duplicate destroy; instead records desired_open = true.
@@ -573,6 +769,7 @@ mod proptest_bugs {
             WindowPhase::Destroying {
                 generation: g1,
                 desired_open: true,
+                dispatching: false,
             }
         );
 
@@ -590,34 +787,166 @@ mod proptest_bugs {
 
         // Spawned reopen task opens g2 -> 3 toggles converge to OPEN.
         let g2 = state
-            .begin_reopen(ticket)
+            .plan_reopen(ticket)
             .expect("reopen ticket must produce a fresh generation");
         assert_ne!(g2, g1);
-        state.commit_open(g2);
+        assert!(!state.finish_open_ok(g2));
         assert_eq!(state.phase, WindowPhase::Open { generation: g2 });
 
-        // Now verify a 4th toggle arriving while Reopening cancels it to CLOSED.
+        // Verify a 4th toggle arriving while Reopening cancels it to CLOSED.
         let ToggleStep::Destroy { generation } = state.plan_toggle(true) else {
             panic!("destroy g2");
         };
         assert_eq!(generation, g2);
-        state.commit_destroy(g2);
+        state.finish_destroy_ok(g2);
         assert_eq!(state.plan_toggle(true), ToggleStep::Deferred); // desired_open = true
         let ticket2 = state.on_destroyed(g2).unwrap();
         assert_eq!(state.plan_toggle(false), ToggleStep::Deferred); // desired_open = false
-        assert_eq!(state.begin_reopen(ticket2), None);
+        assert_eq!(state.plan_reopen(ticket2), None);
         assert_eq!(state.phase, WindowPhase::Closed);
 
-        // Mode switch cancels pending reopen or desired_open while destroying.
+        // Mode switch cancels pending desired_open while destroying.
         let ToggleStep::Open { generation: g3 } = state.plan_toggle(false) else {
             panic!("open g3");
         };
-        state.commit_open(g3);
-        assert!(state.close_for_switch(true));
+        assert!(!state.finish_open_ok(g3));
+        assert_eq!(state.plan_close_for_switch(true), Some(g3));
+        state.finish_destroy_ok(g3);
         assert_eq!(state.plan_toggle(true), ToggleStep::Deferred); // wants open
-        assert!(!state.close_for_switch(true)); // switch clears desired_open
+        assert_eq!(state.plan_close_for_switch(true), None); // switch clears desired_open
         assert_eq!(state.on_destroyed(g3), None);
         assert_eq!(state.phase, WindowPhase::Closed);
+    }
+
+    /// INV-A1 deadlock & rollback regression: verifies transient `Opening` and
+    /// `Destroying { dispatching: true }` phases never hold `Lyrics.toggling`
+    /// across window operations, handle concurrent/synchronous `on_destroyed`,
+    /// destroy-on-finish when toggled off during `Opening`, and roll back cleanly
+    /// on `open()` / `destroy()` errors (including `Closed + window_present`).
+    #[test]
+    fn inv_a1_opening_and_destroying_handle_reentrant_events_and_rollbacks() {
+        // 1. Opening -> toggle flips desired_open=false -> finish_open_ok demands
+        //    destroy outside lock -> synchronous on_destroyed arrives BEFORE
+        //    finish_destroy_ok -> converges to Closed cleanly.
+        let mut state = ToggleState::default();
+        let ToggleStep::Open { generation: g1 } = state.plan_toggle(false) else {
+            panic!("plan open g1");
+        };
+        assert_eq!(state.plan_toggle(false), ToggleStep::Deferred);
+        assert_eq!(
+            state.phase,
+            WindowPhase::Opening {
+                generation: g1,
+                desired_open: false,
+            }
+        );
+        assert!(state.finish_open_ok(g1), "must destroy newly built window");
+        assert_eq!(
+            state.phase,
+            WindowPhase::Destroying {
+                generation: g1,
+                desired_open: false,
+                dispatching: true,
+            }
+        );
+        // Synchronous WindowEvent::Destroyed during window.destroy() advances
+        // state before finish_destroy_ok() runs.
+        assert_eq!(state.on_destroyed(g1), None);
+        assert_eq!(state.phase, WindowPhase::Closed);
+        state.finish_destroy_ok(g1);
+        assert_eq!(state.phase, WindowPhase::Closed);
+
+        // 2. Opening -> synchronous on_destroyed arrives BEFORE finish_open_ok
+        //    -> state moves to Closed and late finish_open_ok does not corrupt it.
+        let ToggleStep::Open { generation: g2 } = state.plan_toggle(false) else {
+            panic!("plan open g2");
+        };
+        assert_eq!(state.on_destroyed(g2), None);
+        assert_eq!(state.phase, WindowPhase::Closed);
+        assert!(!state.finish_open_ok(g2));
+        assert_eq!(state.phase, WindowPhase::Closed);
+
+        // 3. Opening -> open() fails -> rolls back to Closed.
+        let ToggleStep::Open { generation: g3 } = state.plan_toggle(false) else {
+            panic!("plan open g3");
+        };
+        state.finish_open_err(g3);
+        assert_eq!(state.phase, WindowPhase::Closed);
+
+        // 4. Open -> destroy() fails before on_destroyed -> rolls back to Open;
+        //    if on_destroyed already ran before destroy() returned Err, keeps Closed.
+        let ToggleStep::Open { generation: g4 } = state.plan_toggle(false) else {
+            panic!("plan open g4");
+        };
+        assert!(!state.finish_open_ok(g4));
+        let ToggleStep::Destroy { generation } = state.plan_toggle(true) else {
+            panic!("plan destroy g4");
+        };
+        assert_eq!(generation, g4);
+        state.finish_destroy_err(g4);
+        assert_eq!(state.phase, WindowPhase::Open { generation: g4 });
+
+        let ToggleStep::Destroy { .. } = state.plan_toggle(true) else {
+            panic!("plan destroy g4 retry");
+        };
+        assert_eq!(state.on_destroyed(g4), None);
+        assert_eq!(state.phase, WindowPhase::Closed);
+        state.finish_destroy_err(g4);
+        assert_eq!(state.phase, WindowPhase::Closed);
+
+        // 5. Closed + window_present == true in plan_close_for_switch enters
+        //    Destroying consistently and rolls back on finish_destroy_err.
+        let g5 = state
+            .plan_close_for_switch(true)
+            .expect("untracked window must be destroyed");
+        assert_eq!(
+            state.phase,
+            WindowPhase::Destroying {
+                generation: g5,
+                desired_open: false,
+                dispatching: true,
+            }
+        );
+        state.finish_destroy_err(g5);
+        assert_eq!(state.phase, WindowPhase::Open { generation: g5 });
+        let g5_retry = state.plan_close_for_switch(true).unwrap();
+        assert_eq!(g5_retry, g5);
+        state.finish_destroy_ok(g5);
+        assert_eq!(state.on_destroyed(g5), None);
+        assert_eq!(state.phase, WindowPhase::Closed);
+
+        // 6. Real mock App concurrency test: toggle() and close() release
+        //    toggling before calling window.destroy(), so concurrent on_destroyed()
+        //    never deadlocks with toggle() / close().
+        let app = mock_builder()
+            .manage(Lyrics::default())
+            .build(mock_context(noop_assets()))
+            .unwrap();
+        WebviewWindowBuilder::new(app.handle(), LABEL, WebviewUrl::App(PAGE.into()))
+            .build()
+            .unwrap();
+        toggle(app.handle()).unwrap();
+        // Window is now in Destroying { generation: 1, desired_open: false, dispatching: false }.
+        on_destroyed(app.handle(), 1);
+        assert_eq!(
+            app.state::<Lyrics>().toggling.lock().unwrap().phase,
+            WindowPhase::Closed
+        );
+        // close() with pre-existing mock window transitions through Destroying cleanly.
+        close(app.handle());
+        assert_eq!(
+            app.state::<Lyrics>().toggling.lock().unwrap().phase,
+            WindowPhase::Destroying {
+                generation: 2,
+                desired_open: false,
+                dispatching: false,
+            }
+        );
+        on_destroyed(app.handle(), 2);
+        assert_eq!(
+            app.state::<Lyrics>().toggling.lock().unwrap().phase,
+            WindowPhase::Closed
+        );
     }
 
     /// INV-A2 (DesktopLyrics.tla `DesktopLyrics_StaleLines.cfg` 4-state trace):
@@ -780,9 +1109,10 @@ mod proptest_bugs {
     proptest! {
         #![proptest_config(prop_config(64))]
 
-        /// INV-A1: Across arbitrary interleaved toggles, async `WindowEvent::Destroyed`
-        /// completions, off-loop reopen tasks, external closes, mode switches, and stale
-        /// events, the lyrics window state machine NEVER double-opens, NEVER destroys a
+        /// INV-A1: Across arbitrary interleaved toggles, in-flight `Opening`,
+        /// concurrent/synchronous `WindowEvent::Destroyed` during `window.destroy()`,
+        /// off-loop reopen tasks, external closes, mode switches, and stale events,
+        /// the lyrics window state machine NEVER double-opens, NEVER destroys a
         /// closed window, and ALWAYS converges to exact odd/even parity once quiescent.
         #[test]
         fn inv_a1_toggle_state_machine_preserves_parity_across_arbitrary_async_interleavings(
@@ -791,34 +1121,11 @@ mod proptest_bugs {
             let mut state = ToggleState::default();
             let mut window_exists = false;
             let mut live_gen: Option<u64> = None;
-            let mut pending_destroy: Option<u64> = None;
+            let mut pending_open: Option<u64> = None;
+            let mut pending_destroy_dispatch: Option<u64> = None;
+            let mut pending_destroy_event: Option<u64> = None;
             let mut pending_reopens: Vec<u64> = Vec::new();
             let mut toggles_since_closed: usize = 0;
-
-            let drain = |state: &mut ToggleState,
-                         window_exists: &mut bool,
-                         live_gen: &mut Option<u64>,
-                         pending_destroy: &mut Option<u64>,
-                         pending_reopens: &mut Vec<u64>| {
-                if let Some(generation) = pending_destroy.take() {
-                    *window_exists = false;
-                    if *live_gen == Some(generation) {
-                        *live_gen = None;
-                    }
-                    if let Some(ticket) = state.on_destroyed(generation) {
-                        pending_reopens.push(ticket);
-                    }
-                }
-                while !pending_reopens.is_empty() {
-                    let ticket = pending_reopens.remove(0);
-                    if let Some(generation) = state.begin_reopen(ticket) {
-                        assert!(!*window_exists, "reopen attempted while window still exists");
-                        *window_exists = true;
-                        *live_gen = Some(generation);
-                        state.commit_open(generation);
-                    }
-                }
-            };
 
             for ev in events {
                 match ev {
@@ -827,21 +1134,43 @@ mod proptest_bugs {
                         match state.plan_toggle(window_exists) {
                             ToggleStep::Open { generation } => {
                                 prop_assert!(!window_exists, "duplicate window open");
-                                window_exists = true;
-                                live_gen = Some(generation);
-                                state.commit_open(generation);
+                                prop_assert_eq!(pending_open, None, "concurrent open");
+                                pending_open = Some(generation);
                             }
                             ToggleStep::Destroy { generation } => {
                                 prop_assert!(window_exists, "destroy with no window");
-                                prop_assert_eq!(pending_destroy, None, "duplicate destroy sent");
-                                pending_destroy = Some(generation);
-                                state.commit_destroy(generation);
+                                prop_assert_eq!(
+                                    pending_destroy_event,
+                                    None,
+                                    "duplicate destroy sent"
+                                );
+                                pending_destroy_dispatch = Some(generation);
+                                pending_destroy_event = Some(generation);
                             }
                             ToggleStep::Deferred => {}
                         }
                     }
-                    ToggleEvent::FinishDestroy => {
-                        if let Some(generation) = pending_destroy.take() {
+                    ToggleEvent::FinishOpen => {
+                        if let Some(generation) = pending_open.take() {
+                            prop_assert!(!window_exists, "open completed while window exists");
+                            window_exists = true;
+                            live_gen = Some(generation);
+                            if state.finish_open_ok(generation) {
+                                // desired_open flipped false during Opening -> destroy outside lock.
+                                prop_assert_eq!(pending_destroy_event, None);
+                                pending_destroy_dispatch = Some(generation);
+                                pending_destroy_event = Some(generation);
+                            }
+                        }
+                    }
+                    ToggleEvent::FinishDestroyDispatch => {
+                        if let Some(generation) = pending_destroy_dispatch.take() {
+                            state.finish_destroy_ok(generation);
+                        }
+                    }
+                    ToggleEvent::EventLoopDestroyed => {
+                        // Can fire BEFORE FinishDestroyDispatch (synchronous destroy completion!).
+                        if let Some(generation) = pending_destroy_event.take() {
                             window_exists = false;
                             if live_gen == Some(generation) {
                                 live_gen = None;
@@ -851,20 +1180,19 @@ mod proptest_bugs {
                             }
                         }
                     }
-                    ToggleEvent::FinishReopen => {
+                    ToggleEvent::RunReopenTask => {
                         if !pending_reopens.is_empty() {
                             let ticket = pending_reopens.remove(0);
-                            if let Some(generation) = state.begin_reopen(ticket) {
+                            if let Some(generation) = state.plan_reopen(ticket) {
                                 prop_assert!(!window_exists, "reopen while window exists");
-                                window_exists = true;
-                                live_gen = Some(generation);
-                                state.commit_open(generation);
+                                prop_assert_eq!(pending_open, None, "reopen while opening");
+                                pending_open = Some(generation);
                             }
                         }
                     }
                     ToggleEvent::ExternalClose => {
                         if let Some(generation) = live_gen
-                            && pending_destroy != Some(generation)
+                            && pending_destroy_event != Some(generation)
                         {
                             live_gen = None;
                             window_exists = false;
@@ -874,35 +1202,75 @@ mod proptest_bugs {
                         }
                     }
                     ToggleEvent::ModeSwitchClose => {
-                        if state.close_for_switch(window_exists) {
+                        if let Some(generation) = state.plan_close_for_switch(window_exists) {
                             prop_assert!(window_exists);
-                            prop_assert_eq!(pending_destroy, None);
-                            pending_destroy = live_gen;
+                            prop_assert_eq!(pending_destroy_event, None);
+                            pending_destroy_dispatch = Some(generation);
+                            pending_destroy_event = Some(generation);
                         }
                         toggles_since_closed = 0;
                     }
                     ToggleEvent::StaleDestroyed(stale_gen) => {
-                        if Some(stale_gen) != live_gen && pending_destroy != Some(stale_gen) {
+                        if Some(stale_gen) != live_gen
+                            && pending_open != Some(stale_gen)
+                            && pending_destroy_event != Some(stale_gen)
+                        {
                             prop_assert_eq!(state.on_destroyed(stale_gen), None);
                         }
                     }
                     ToggleEvent::StaleReopen(stale_ticket) => {
                         if !pending_reopens.contains(&stale_ticket) {
-                            prop_assert_eq!(state.begin_reopen(stale_ticket), None);
+                            prop_assert_eq!(state.plan_reopen(stale_ticket), None);
                         }
                     }
                 }
             }
 
-            // Drain all pending async destroy/reopen tasks to quiescence and
+            // Drain all pending async open/destroy/reopen tasks to quiescence and
             // assert exact InvToggleParity.
-            drain(
-                &mut state,
-                &mut window_exists,
-                &mut live_gen,
-                &mut pending_destroy,
-                &mut pending_reopens,
-            );
+            for _ in 0..16 {
+                if let Some(generation) = pending_open.take() {
+                    prop_assert!(!window_exists);
+                    window_exists = true;
+                    live_gen = Some(generation);
+                    if state.finish_open_ok(generation) {
+                        pending_destroy_dispatch = Some(generation);
+                        pending_destroy_event = Some(generation);
+                    }
+                }
+                if let Some(generation) = pending_destroy_dispatch.take() {
+                    state.finish_destroy_ok(generation);
+                }
+                if let Some(generation) = pending_destroy_event.take() {
+                    window_exists = false;
+                    if live_gen == Some(generation) {
+                        live_gen = None;
+                    }
+                    if let Some(ticket) = state.on_destroyed(generation) {
+                        pending_reopens.push(ticket);
+                    }
+                }
+                if !pending_reopens.is_empty() {
+                    let ticket = pending_reopens.remove(0);
+                    if let Some(generation) = state.plan_reopen(ticket) {
+                        prop_assert!(!window_exists);
+                        pending_open = Some(generation);
+                    }
+                }
+                if pending_open.is_none()
+                    && pending_destroy_dispatch.is_none()
+                    && pending_destroy_event.is_none()
+                    && pending_reopens.is_empty()
+                {
+                    break;
+                }
+            }
+
+            prop_assert_eq!(pending_open, None);
+            prop_assert_eq!(pending_destroy_dispatch, None);
+            prop_assert_eq!(pending_destroy_event, None);
+            prop_assert!(pending_reopens.is_empty());
+
             let expected_open = (toggles_since_closed % 2) == 1;
             prop_assert_eq!(window_exists, expected_open);
             prop_assert_eq!(matches!(state.phase, WindowPhase::Open { .. }), expected_open);
