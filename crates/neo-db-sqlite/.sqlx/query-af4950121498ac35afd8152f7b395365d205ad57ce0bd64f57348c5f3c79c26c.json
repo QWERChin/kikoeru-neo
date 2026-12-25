@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT DISTINCT work_id AS \"work_id!: i64\" FROM import_pending WHERE state = 'pending'",
+  "describe": {
+    "columns": [
+      {
+        "name": "work_id!: i64",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "import_pending",
+            "name": "work_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "af4950121498ac35afd8152f7b395365d205ad57ce0bd64f57348c5f3c79c26c"
+}

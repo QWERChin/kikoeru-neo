@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT work_id AS \"work_id!: i64\" FROM (\n               SELECT work_id FROM work_locations GROUP BY work_id HAVING COUNT(*) > 1\n               UNION\n               SELECT work_id FROM tracks WHERE duplicate_of IS NOT NULL\n           ) AS d",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "work_id!: i64",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "670706dfa6ff7035c7830790dbbacdfa9bb5306d86a837ea065b739626761c82"
+}

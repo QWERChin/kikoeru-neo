@@ -136,6 +136,122 @@ async fn enqueue_once(
     Ok(Enqueued::Created(id))
 }
 
+/// Enqueues multiple tasks with no `queue_limit` in a single transaction,
+/// deduplicating active keys as [`enqueue`] does. Used for scan probe batches.
+///
+/// # Errors
+/// Any database error.
+pub async fn enqueue_batch(
+    write: &crate::Pool,
+    items: &[BatchEnqueueItem],
+    now: i64,
+) -> Result<BatchEnqueued, sqlx::Error> {
+    if items.is_empty() {
+        return Ok(BatchEnqueued::Committed(Vec::new()));
+    }
+    neo_core::db::retry_busy(|| enqueue_batch_once(write, items, now)).await
+}
+
+async fn enqueue_batch_once(
+    write: &crate::Pool,
+    items: &[BatchEnqueueItem],
+    now: i64,
+) -> Result<BatchEnqueued, sqlx::Error> {
+    use std::collections::HashMap;
+    let mut tx = write.begin().await?;
+    // Look up all active dedupe keys for the batch in one query.
+    let keys: Vec<&str> = items
+        .iter()
+        .filter_map(|i| i.dedupe_key.as_deref())
+        .collect();
+    let mut active: HashMap<String, i64> = HashMap::new();
+    for chunk in keys.chunks(500) {
+        let mut qb = sqlx::QueryBuilder::<crate::Database>::new(
+            "SELECT dedupe_key, id FROM tasks WHERE state IN ('queued', 'running') AND dedupe_key IN (",
+        );
+        let mut sep = qb.separated(", ");
+        for key in chunk {
+            sep.push_bind(*key);
+        }
+        sep.push_unseparated(")");
+        let rows: Vec<(String, i64)> = qb.build_query_as().fetch_all(&mut *tx).await?;
+        for (k, id) in rows {
+            active.insert(k, id);
+        }
+    }
+    let mut entries: Vec<(i64, bool)> = Vec::with_capacity(items.len());
+    // Collect indices that genuinely need inserting (skipping active keys and
+    // duplicate keys earlier in the same batch).
+    let mut to_insert: Vec<(usize, &BatchEnqueueItem)> = Vec::new();
+    let mut batch_key_slot: HashMap<&str, usize> = HashMap::new();
+    let mut duplicate_of_slot: Vec<Option<usize>> = vec![None; items.len()];
+    for (idx, item) in items.iter().enumerate() {
+        if let Some(key) = item.dedupe_key.as_deref() {
+            if let Some(&id) = active.get(key) {
+                entries.push((id, false));
+                continue;
+            }
+            if let Some(&first_idx) = batch_key_slot.get(key) {
+                entries.push((0, false));
+                duplicate_of_slot[idx] = Some(first_idx);
+                continue;
+            }
+            batch_key_slot.insert(key, idx);
+        }
+        entries.push((0, true));
+        to_insert.push((idx, item));
+    }
+    // Insert new rows in multi-row chunks (6 binds/row; 500 rows = 3000 binds).
+    for chunk in to_insert.chunks(500) {
+        let mut qb = sqlx::QueryBuilder::<crate::Database>::new(
+            "INSERT INTO tasks (kind, dedupe_key, state, payload, created_at, updated_at) ",
+        );
+        qb.push_values(chunk, |mut b, (_, item)| {
+            b.push_bind(item.kind.as_str())
+                .push_bind(item.dedupe_key.as_deref())
+                .push_bind("queued")
+                .push_bind(item.payload.as_str())
+                .push_bind(now)
+                .push_bind(now);
+        });
+        qb.push(" RETURNING id");
+        let ids: Vec<i64> = qb.build_query_scalar().fetch_all(&mut *tx).await?;
+        for ((idx, _), id) in chunk.iter().zip(ids) {
+            entries[*idx] = (id, true);
+        }
+    }
+    for (idx, first) in duplicate_of_slot.into_iter().enumerate() {
+        if let Some(first_idx) = first {
+            entries[idx] = (entries[first_idx].0, false);
+        }
+    }
+    let xid: Option<String> = if <crate::Database as sqlx::Database>::NAME == "PostgreSQL" {
+        Some(
+            sqlx::query_scalar("SELECT pg_current_xact_id()::text")
+                .fetch_one(&mut *tx)
+                .await?,
+        )
+    } else {
+        None
+    };
+    if let Err(error) = tx.commit().await {
+        if let Some(xid) = xid
+            && matches!(
+                error,
+                sqlx::Error::Io(_) | sqlx::Error::Tls(_) | sqlx::Error::Protocol(_)
+            )
+        {
+            return Ok(BatchEnqueued::CommitUnknown {
+                entries,
+                xid,
+                error,
+            });
+        }
+        return Err(error);
+    }
+    Ok(BatchEnqueued::Committed(entries))
+}
+
 /// Checks a PostgreSQL transaction returned by [`Enqueued::CommitUnknown`].
 /// Each poll uses the read pool outside the original transaction, so it
 /// neither waits for the write connection nor reuses an old snapshot.
@@ -209,7 +325,8 @@ pub async fn get(read: &crate::Pool, id: i64) -> Result<Option<TaskRow>, sqlx::E
 }
 
 /// One page of tasks, newest first, optionally of one state and without
-/// one kind. No task has an empty kind, so `''` stands for "none left out".
+/// one kind. Branching on `state` lets the planner use `tasks_state_created`
+/// or `tasks_created` directly without scanning or sorting the whole table.
 ///
 /// # Errors
 /// Any database error.
@@ -222,19 +339,33 @@ pub async fn list(
 ) -> Result<Vec<TaskRow>, sqlx::Error> {
     let limit = i64::from(limit);
     let offset = i64::try_from(offset).unwrap_or(i64::MAX);
-    sqlx::query_as!(
-        TaskRow,
-        r#"SELECT id AS "id!: i64", kind, dedupe_key, state, payload, result, progress, message,
-                  created_at, updated_at
-           FROM tasks WHERE state = COALESCE($1, state) AND kind <> COALESCE($2, '')
-           ORDER BY created_at DESC, id DESC LIMIT $3 OFFSET $4"#,
-        state,
-        exclude_kind,
-        limit,
-        offset
-    )
-    .fetch_all(read)
-    .await
+    match state {
+        Some(state) => sqlx::query_as!(
+            TaskRow,
+            r#"SELECT id AS "id!: i64", kind, dedupe_key, state, payload, result, progress, message,
+                          created_at, updated_at
+                   FROM tasks WHERE state = $1 AND kind <> COALESCE($2, '')
+                   ORDER BY created_at DESC, id DESC LIMIT $3 OFFSET $4"#,
+            state,
+            exclude_kind,
+            limit,
+            offset
+        )
+        .fetch_all(read)
+        .await,
+        None => sqlx::query_as!(
+            TaskRow,
+            r#"SELECT id AS "id!: i64", kind, dedupe_key, state, payload, result, progress, message,
+                          created_at, updated_at
+                   FROM tasks WHERE kind <> COALESCE($1, '')
+                   ORDER BY created_at DESC, id DESC LIMIT $2 OFFSET $3"#,
+            exclude_kind,
+            limit,
+            offset
+        )
+        .fetch_all(read)
+        .await,
+    }
 }
 
 /// The number of tasks [`list`] pages through with the same filters.
@@ -246,14 +377,27 @@ pub async fn count(
     state: Option<&str>,
     exclude_kind: Option<&str>,
 ) -> Result<i64, sqlx::Error> {
-    sqlx::query_scalar!(
-        r#"SELECT COUNT(*) AS "n!: i64" FROM tasks
-           WHERE state = COALESCE($1, state) AND kind <> COALESCE($2, '')"#,
-        state,
-        exclude_kind
-    )
-    .fetch_one(read)
-    .await
+    match state {
+        Some(state) => {
+            sqlx::query_scalar!(
+                r#"SELECT COUNT(*) AS "n!: i64" FROM tasks
+                   WHERE state = $1 AND kind <> COALESCE($2, '')"#,
+                state,
+                exclude_kind
+            )
+            .fetch_one(read)
+            .await
+        }
+        None => {
+            sqlx::query_scalar!(
+                r#"SELECT COUNT(*) AS "n!: i64" FROM tasks
+                   WHERE kind <> COALESCE($1, '')"#,
+                exclude_kind
+            )
+            .fetch_one(read)
+            .await
+        }
+    }
 }
 
 /// Sets the human-readable status line of a running task, such as the

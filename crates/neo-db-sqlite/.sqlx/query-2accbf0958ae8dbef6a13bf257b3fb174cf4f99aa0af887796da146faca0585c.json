@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT t.id AS \"id!\", t.name, COUNT(*) AS \"work_count!: i64\"\n           FROM tags t\n           JOIN work_tags wt ON wt.tag_id = t.id\n           JOIN works w ON w.id = wt.work_id AND w.missing_at IS NULL\n           GROUP BY t.id ORDER BY t.name, t.id",
+  "query": "SELECT c.id AS \"id!\", c.name, wc.work_count AS \"work_count!: i64\"\n           FROM (\n               SELECT circle_id, COUNT(*) AS work_count\n               FROM works\n               WHERE missing_at IS NULL AND circle_id IS NOT NULL\n               GROUP BY circle_id\n           ) wc\n           JOIN circles c ON c.id = wc.circle_id\n           ORDER BY c.name, c.id",
   "describe": {
     "columns": [
       {
@@ -9,7 +9,7 @@
         "type_info": "Integer",
         "origin": {
           "Table": {
-            "table": "tags",
+            "table": "circles",
             "name": "id"
           }
         }
@@ -20,7 +20,7 @@
         "type_info": "Text",
         "origin": {
           "Table": {
-            "table": "tags",
+            "table": "circles",
             "name": "name"
           }
         }
@@ -41,5 +41,5 @@
       false
     ]
   },
-  "hash": "1c7a4a1e2b5d60a772319f7b4e7b6d89387bb5a8dffc6d26e7ba2cb7245fc162"
+  "hash": "2accbf0958ae8dbef6a13bf257b3fb174cf4f99aa0af887796da146faca0585c"
 }

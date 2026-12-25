@@ -61,6 +61,17 @@ pub async fn put(tx: &mut crate::Tx<'_>, state: &State) -> Result<(), sqlx::Erro
     Ok(())
 }
 
+/// Whether any waiting legacy rows exist at all, so scans of ordinary
+/// libraries skip per-work `claim` lookups.
+///
+/// # Errors
+/// Any database error.
+pub async fn has_any(read: &crate::Pool) -> sqlx::Result<bool> {
+    sqlx::query_scalar!(r#"SELECT EXISTS (SELECT 1 FROM legacy_user_state) AS "e!: bool""#)
+        .fetch_one(read)
+        .await
+}
+
 /// Moves the waiting rows for `code` onto the work `work_id`, then deletes
 /// them. Favorites and reviews the user already has stay as they are. An
 /// old position replaces the library's only when it is newer, because the
@@ -82,6 +93,9 @@ pub async fn claim(
     )
     .fetch_all(&mut **tx)
     .await?;
+    if rows.is_empty() {
+        return Ok(Claimed::default());
+    }
     let mut claimed = Claimed::default();
     for row in rows {
         let user_id = row.user_id;

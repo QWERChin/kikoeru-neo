@@ -194,6 +194,35 @@ pub async fn track_version(
     .map(|r| (r.source_version, r.size, r.mtime)))
 }
 
+/// Batch version of [`track_version`] for scan probe submission.
+///
+/// # Errors
+/// Any database error.
+pub async fn track_versions(
+    read: &crate::Pool,
+    ids: &[i64],
+) -> Result<Vec<(i64, i64, Option<i64>, Option<i64>)>, sqlx::Error> {
+    let mut out = Vec::with_capacity(ids.len());
+    for chunk in ids.chunks(500) {
+        let mut qb = sqlx::QueryBuilder::<crate::Database>::new(
+            "SELECT t.id, r.source_version, t.size, t.mtime
+             FROM tracks t
+             JOIN work_locations l ON l.id = t.location_id
+             JOIN roots r ON r.id = l.root_id
+             WHERE t.id IN (",
+        );
+        let mut sep = qb.separated(", ");
+        for id in chunk {
+            sep.push_bind(*id);
+        }
+        sep.push_unseparated(")");
+        let rows: Vec<(i64, i64, Option<i64>, Option<i64>)> =
+            qb.build_query_as().fetch_all(read).await?;
+        out.extend(rows);
+    }
+    Ok(out)
+}
+
 /// The current source version, for pairing a row with its storage backend.
 ///
 /// # Errors

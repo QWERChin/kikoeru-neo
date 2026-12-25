@@ -37,14 +37,38 @@ pub async fn get(
         barrier.wait().await;
         barrier.wait().await;
     }
-    // Copies of a file in another location are not listed.
-    let count = sqlx::query_scalar!(
-        r#"SELECT COUNT(*) AS "n!: i64" FROM tracks WHERE work_id = $1 AND duplicate_of IS NULL"#,
-        work_id
+    // Copies of a file in another location are not listed. Fetch up to
+    // MAX_TRACKS + 1 rows so normal works skip a separate COUNT(*) scan;
+    // only oversized works query the exact count for the 413 message.
+    let fresh_since = neo_core::db::now_ms() - neo_core::db::analysis::UNKNOWN_MTIME_TTL_MS;
+    let track_limit = MAX_TRACKS + 1;
+    let rows = sqlx::query!(
+        r#"SELECT t.id AS "id!", t.location_id, t.rel_path, t.display_path, t.kind, t.size,
+                  t.duration_ms, t.missing_at IS NOT NULL AS "missing!: bool", t.probe,
+                  a.track_id IS NOT NULL AS "analyzed!: bool",
+                  a.integrated_lufs AS "integrated_lufs?: f64",
+                  a.true_peak_dbtp AS "true_peak_dbtp?: f64"
+           FROM tracks t
+           LEFT JOIN track_analysis a
+             ON a.track_id = t.id AND a.size IS NOT DISTINCT FROM t.size
+               AND a.mtime IS NOT DISTINCT FROM t.mtime
+               AND (a.mtime IS NOT NULL OR a.analyzed_at >= $1)
+           WHERE t.work_id = $2 AND t.duplicate_of IS NULL
+           ORDER BY t.sort_key, t.id
+           LIMIT $3"#,
+        fresh_since,
+        work_id,
+        track_limit
     )
-    .fetch_one(&mut *tx)
+    .fetch_all(&mut *tx)
     .await?;
-    if count > MAX_TRACKS {
+    if i64::try_from(rows.len()).unwrap_or(i64::MAX) > MAX_TRACKS {
+        let count = sqlx::query_scalar!(
+            r#"SELECT COUNT(*) AS "n!: i64" FROM tracks WHERE work_id = $1 AND duplicate_of IS NULL"#,
+            work_id
+        )
+        .fetch_one(&mut *tx)
+        .await?;
         return Err(DetailError::TooManyTracks(count));
     }
     let vas = sqlx::query_as!(
@@ -71,25 +95,6 @@ pub async fn get(
         })
     })
     .collect::<Result<Vec<_>, DetailError>>()?;
-    let fresh_since = neo_core::db::now_ms() - neo_core::db::analysis::UNKNOWN_MTIME_TTL_MS;
-    let rows = sqlx::query!(
-        r#"SELECT t.id AS "id!", t.location_id, t.rel_path, t.display_path, t.kind, t.size,
-                  t.duration_ms, t.missing_at IS NOT NULL AS "missing!: bool", t.probe,
-                  a.track_id IS NOT NULL AS "analyzed!: bool",
-                  a.integrated_lufs AS "integrated_lufs?: f64",
-                  a.true_peak_dbtp AS "true_peak_dbtp?: f64"
-           FROM tracks t
-           LEFT JOIN track_analysis a
-             ON a.track_id = t.id AND a.size IS NOT DISTINCT FROM t.size
-               AND a.mtime IS NOT DISTINCT FROM t.mtime
-               AND (a.mtime IS NOT NULL OR a.analyzed_at >= $1)
-           WHERE t.work_id = $2 AND t.duplicate_of IS NULL
-           ORDER BY t.sort_key, t.id"#,
-        fresh_since,
-        work_id
-    )
-    .fetch_all(&mut *tx)
-    .await?;
     // A subtitle belongs to tracks in its own location only: two locations
     // may hold different files under the same name. Hidden copies count,
     // since a shown track can sit next to a subtitle that is a copy.
@@ -219,12 +224,19 @@ const SUBTITLE_ORDER: [&str; 4] = ["vtt", "srt", "lrc", "ass"];
 
 fn subtitle_format(path: &[u8]) -> Option<&'static str> {
     let dot = path.iter().rposition(|b| *b == b'.')?;
-    let ext = std::str::from_utf8(&path[dot + 1..])
-        .ok()?
-        .to_ascii_lowercase();
-    // ssa is the older form of ass, and JASSUB and the converter read both.
-    let ext = if ext == "ssa" { "ass".to_owned() } else { ext };
-    SUBTITLE_ORDER.into_iter().find(|f| *f == ext)
+    let ext = &path[dot + 1..];
+    if ext.eq_ignore_ascii_case(b"vtt") {
+        Some("vtt")
+    } else if ext.eq_ignore_ascii_case(b"srt") {
+        Some("srt")
+    } else if ext.eq_ignore_ascii_case(b"lrc") {
+        Some("lrc")
+    } else if ext.eq_ignore_ascii_case(b"ass") || ext.eq_ignore_ascii_case(b"ssa") {
+        // ssa is the older form of ass, and JASSUB and the converter read both.
+        Some("ass")
+    } else {
+        None
+    }
 }
 
 /// A subtitle belongs to a track when it sits in the same directory and is
@@ -236,15 +248,24 @@ fn subtitle_formats(
     track: &[u8],
     subtitles: &HashMap<(i64, &[u8]), Vec<&'static str>>,
 ) -> Vec<&'static str> {
-    let mut found: Vec<&'static str> = subtitles
-        .get(&(location, track))
+    if subtitles.is_empty() {
+        return Vec::new();
+    }
+    let exact = subtitles.get(&(location, track));
+    let stemmed = strip_extension(track).and_then(|s| subtitles.get(&(location, s)));
+    if exact.is_none() && stemmed.is_none() {
+        return Vec::new();
+    }
+    let mut found: Vec<&'static str> = exact
         .into_iter()
-        .chain(strip_extension(track).and_then(|s| subtitles.get(&(location, s))))
+        .chain(stemmed)
         .flatten()
         .copied()
         .collect();
-    found.sort_by_key(|f| SUBTITLE_ORDER.iter().position(|o| o == f));
-    found.dedup();
+    if found.len() > 1 {
+        found.sort_by_key(|f| SUBTITLE_ORDER.iter().position(|o| o == f));
+        found.dedup();
+    }
     found
 }
 

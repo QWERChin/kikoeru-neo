@@ -467,6 +467,249 @@ pub async fn set_progress_track(
     Ok(())
 }
 
+/// Works currently marked missing, using partial index `works_missing_id`.
+///
+/// # Errors
+/// Any database error.
+pub async fn missing_work_ids(read: &crate::Pool) -> sqlx::Result<Vec<i64>> {
+    sqlx::query_scalar!(r#"SELECT id AS "id!" FROM works WHERE missing_at IS NOT NULL"#)
+        .fetch_all(read)
+        .await
+}
+
+/// Locations in `root_id` that already have a complete listing timestamp.
+///
+/// # Errors
+/// Any database error.
+pub async fn listed_locations(read: &crate::Pool, root_id: &str) -> sqlx::Result<Vec<i64>> {
+    sqlx::query_scalar!(
+        r#"SELECT id AS "id!" FROM work_locations WHERE root_id = $1 AND listed_at IS NOT NULL"#,
+        root_id
+    )
+    .fetch_all(read)
+    .await
+}
+
+/// Inserts a batch of new tracks in one statement per chunk, returning their
+/// IDs in input order.
+///
+/// # Errors
+/// Any database error.
+pub async fn insert_tracks_batch(
+    tx: &mut crate::Tx<'_>,
+    work_id: i64,
+    location_id: i64,
+    tracks: &[NewTrack<'_>],
+) -> sqlx::Result<Vec<i64>> {
+    let mut ids = Vec::with_capacity(tracks.len());
+    // 10 bound parameters per row; 500 rows = 5000 binds, well within limits.
+    for chunk in tracks.chunks(500) {
+        let mut qb = sqlx::QueryBuilder::<crate::Database>::new(
+            "INSERT INTO tracks (work_id, location_id, rel_path, display_path, sort_key,
+                                 kind, size, mtime, duration_ms, duration_src) ",
+        );
+        qb.push_values(chunk, |mut b, item| {
+            let duration_src = item.imported_duration_ms.map(|_| "imported");
+            b.push_bind(work_id)
+                .push_bind(location_id)
+                .push_bind(item.rel_path)
+                .push_bind(item.file.display)
+                .push_bind(item.file.sort_key)
+                .push_bind(item.file.kind)
+                .push_bind(item.file.size)
+                .push_bind(item.file.mtime)
+                .push_bind(item.imported_duration_ms)
+                .push_bind(duration_src);
+        });
+        qb.push(" RETURNING id");
+        let chunk_ids: Vec<i64> = qb.build_query_scalar().fetch_all(&mut **tx).await?;
+        ids.extend(chunk_ids);
+    }
+    Ok(ids)
+}
+
+/// Updates `listed_at` for a batch of unchanged locations whose digest did not
+/// change.
+///
+/// # Errors
+/// Any database error.
+pub async fn touch_listed_batch(
+    tx: &mut crate::Tx<'_>,
+    location_ids: &[i64],
+    now: i64,
+) -> sqlx::Result<()> {
+    for chunk in location_ids.chunks(500) {
+        let mut qb =
+            sqlx::QueryBuilder::<crate::Database>::new("UPDATE work_locations SET listed_at = ");
+        qb.push_bind(now);
+        qb.push(" WHERE id IN (");
+        let mut sep = qb.separated(", ");
+        for id in chunk {
+            sep.push_bind(*id);
+        }
+        sep.push_unseparated(")");
+        qb.build().execute(&mut **tx).await?;
+    }
+    Ok(())
+}
+
+/// Works that have more than one location or at least one track currently
+/// marked as a duplicate. A single-location work with no `duplicate_of` links
+/// has unique `(location_id, rel_path)` tracks and needs no deduplication pass.
+///
+/// # Errors
+/// Any database error.
+pub async fn works_needing_dedupe(read: &crate::Pool) -> sqlx::Result<Vec<i64>> {
+    sqlx::query_scalar!(
+        r#"SELECT work_id AS "work_id!: i64" FROM (
+               SELECT work_id FROM work_locations GROUP BY work_id HAVING COUNT(*) > 1
+               UNION
+               SELECT work_id FROM tracks WHERE duplicate_of IS NOT NULL
+           ) AS d"#
+    )
+    .fetch_all(read)
+    .await
+}
+
+/// Distinct work IDs that currently have pending imported progress rows.
+///
+/// # Errors
+/// Any database error.
+pub async fn works_with_pending_imports(read: &crate::Pool) -> sqlx::Result<Vec<i64>> {
+    sqlx::query_scalar!(
+        r#"SELECT DISTINCT work_id AS "work_id!: i64" FROM import_pending WHERE state = 'pending'"#
+    )
+    .fetch_all(read)
+    .await
+}
+
+/// Looks up existing work IDs for a batch of codes in one query per chunk.
+///
+/// # Errors
+/// Any database error.
+pub async fn works_by_codes(
+    tx: &mut crate::Tx<'_>,
+    codes: &[&str],
+) -> sqlx::Result<Vec<(String, i64)>> {
+    let mut out = Vec::new();
+    for chunk in codes.chunks(500) {
+        let mut qb = sqlx::QueryBuilder::<crate::Database>::new(
+            "SELECT code, id FROM works WHERE code IN (",
+        );
+        let mut sep = qb.separated(", ");
+        for code in chunk {
+            sep.push_bind(*code);
+        }
+        sep.push_unseparated(")");
+        let rows: Vec<(String, i64)> = qb.build_query_as().fetch_all(&mut **tx).await?;
+        out.extend(rows);
+    }
+    Ok(out)
+}
+
+/// Inserts a batch of new works in one statement per chunk, returning their
+/// IDs in input order.
+///
+/// # Errors
+/// Any database error.
+pub async fn insert_works_batch(
+    tx: &mut crate::Tx<'_>,
+    works: &[(&str, &str)],
+    now: i64,
+) -> sqlx::Result<Vec<i64>> {
+    let mut ids = Vec::with_capacity(works.len());
+    for chunk in works.chunks(500) {
+        let mut qb = sqlx::QueryBuilder::<crate::Database>::new(
+            "INSERT INTO works (code, title, metadata_src, created_at, updated_at) ",
+        );
+        qb.push_values(chunk, |mut b, &(code, title)| {
+            b.push_bind(code)
+                .push_bind(title)
+                .push_bind("none")
+                .push_bind(now)
+                .push_bind(now);
+        });
+        qb.push(" RETURNING id");
+        let chunk_ids: Vec<i64> = qb.build_query_scalar().fetch_all(&mut **tx).await?;
+        ids.extend(chunk_ids);
+    }
+    Ok(ids)
+}
+
+/// Inserts a batch of new locations in one statement per chunk, returning
+/// their IDs in input order.
+///
+/// # Errors
+/// Any database error.
+pub async fn insert_locations_batch(
+    tx: &mut crate::Tx<'_>,
+    locs: &[NewLocation<'_>],
+) -> sqlx::Result<Vec<i64>> {
+    let mut ids = Vec::with_capacity(locs.len());
+    for chunk in locs.chunks(500) {
+        let mut qb = sqlx::QueryBuilder::<crate::Database>::new(
+            "INSERT INTO work_locations (work_id, root_id, rel_path, display_path) ",
+        );
+        qb.push_values(chunk, |mut b, loc| {
+            b.push_bind(loc.work_id)
+                .push_bind(loc.root_id)
+                .push_bind(loc.rel_path)
+                .push_bind(loc.display);
+        });
+        qb.push(" RETURNING id");
+        let chunk_ids: Vec<i64> = qb.build_query_scalar().fetch_all(&mut **tx).await?;
+        ids.extend(chunk_ids);
+    }
+    Ok(ids)
+}
+
+#[derive(sqlx::FromRow)]
+struct LocationTrackQueryRow {
+    location_id: i64,
+    id: i64,
+    rel_path: Vec<u8>,
+    size: Option<i64>,
+    mtime: Option<i64>,
+    missing: bool,
+    probed: bool,
+}
+
+/// Loads existing tracks for a batch of locations in one query per chunk.
+///
+/// # Errors
+/// Any database error.
+pub async fn locations_tracks_batch(
+    read: &crate::Pool,
+    location_ids: &[i64],
+) -> sqlx::Result<Vec<LocationTrackRow>> {
+    let mut out = Vec::new();
+    for chunk in location_ids.chunks(500) {
+        let mut qb = sqlx::QueryBuilder::<crate::Database>::new(
+            "SELECT location_id, id, rel_path, size, mtime,
+                    missing_at IS NOT NULL AS missing, probe IS NOT NULL AS probed
+             FROM tracks WHERE location_id IN (",
+        );
+        let mut sep = qb.separated(", ");
+        for id in chunk {
+            sep.push_bind(*id);
+        }
+        sep.push_unseparated(")");
+        let rows: Vec<LocationTrackQueryRow> = qb.build_query_as().fetch_all(read).await?;
+        out.extend(rows.into_iter().map(|r| LocationTrackRow {
+            location_id: r.location_id,
+            track: TrackRow {
+                id: r.id,
+                rel_path: r.rel_path,
+                size: r.size,
+                mtime: r.mtime,
+                missing: r.missing,
+                probed: r.probed,
+            },
+        }));
+    }
+    Ok(out)
+}
+
 /// # Errors
 /// Any database error.
 pub async fn set_pending_state(

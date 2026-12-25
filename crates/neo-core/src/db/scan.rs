@@ -29,6 +29,22 @@ pub struct TrackRow {
     pub probed: bool,
 }
 
+/// A track row tagged with its `location_id`, returned by batch prefetches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocationTrackRow {
+    pub location_id: i64,
+    pub track: TrackRow,
+}
+
+/// A new location row to insert in a batch.
+#[derive(Debug, Clone, Copy)]
+pub struct NewLocation<'a> {
+    pub work_id: i64,
+    pub root_id: &'a str,
+    pub rel_path: &'a [u8],
+    pub display: &'a str,
+}
+
 /// A file found in a listing. `kind` is `names::Kind::as_str()`.
 #[derive(Debug, Clone, Copy)]
 pub struct ListedFile<'a> {
@@ -37,6 +53,14 @@ pub struct ListedFile<'a> {
     pub kind: &'a str,
     pub size: Option<i64>,
     pub mtime: Option<i64>,
+}
+
+/// A new track row to insert in a batch.
+#[derive(Debug, Clone, Copy)]
+pub struct NewTrack<'a> {
+    pub rel_path: &'a [u8],
+    pub file: ListedFile<'a>,
+    pub imported_duration_ms: Option<i64>,
 }
 
 /// One copy of a file of a work, for picking the copy that is shown.

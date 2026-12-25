@@ -183,8 +183,24 @@ async fn page_of(
     page: u32,
 ) -> Result<Json<Page<WorkSummary>>, HttpError> {
     let db = state.db();
-    let total = works::count(db, &query).await?;
-    let items = works::list(db, &query).await.map_err(HttpError::internal)?;
+    // Run the page query and total count in parallel across the read pool.
+    // On page 1 with a partial page, count is skipped entirely.
+    let (items, total) = if query.offset == 0 {
+        let items = works::list(db, &query).await.map_err(HttpError::internal)?;
+        if items.len() < query.limit as usize {
+            let total = i64::try_from(items.len()).map_err(HttpError::internal)?;
+            (items, total)
+        } else {
+            let total = works::count(db, &query).await?;
+            (items, total)
+        }
+    } else {
+        let (total, items) = tokio::try_join!(
+            async { works::count(db, &query).await.map_err(HttpError::from) },
+            async { works::list(db, &query).await.map_err(HttpError::internal) },
+        )?;
+        (items, total)
+    };
     Ok(Json(Page {
         items,
         page,

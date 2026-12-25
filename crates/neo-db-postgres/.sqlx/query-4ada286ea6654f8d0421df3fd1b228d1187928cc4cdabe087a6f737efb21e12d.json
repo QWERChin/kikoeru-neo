@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT c.id AS \"id!\", c.name, COUNT(*) AS \"work_count!: i64\"\n           FROM circles c JOIN works w ON w.circle_id = c.id AND w.missing_at IS NULL\n           GROUP BY c.id ORDER BY c.name, c.id",
+  "query": "SELECT t.id AS \"id!\", t.name, wt.work_count AS \"work_count!: i64\"\n           FROM (\n               SELECT tag_id, COUNT(*) AS work_count\n               FROM work_tags\n               WHERE work_id NOT IN (SELECT id FROM works WHERE missing_at IS NOT NULL)\n               GROUP BY tag_id\n           ) wt\n           JOIN tags t ON t.id = wt.tag_id\n           ORDER BY t.name, t.id",
   "describe": {
     "columns": [
       {
@@ -9,7 +9,7 @@
         "type_info": "Int8",
         "origin": {
           "Table": {
-            "table": "circles",
+            "table": "tags",
             "name": "id"
           }
         }
@@ -20,7 +20,7 @@
         "type_info": "Text",
         "origin": {
           "Table": {
-            "table": "circles",
+            "table": "tags",
             "name": "name"
           }
         }
@@ -41,5 +41,5 @@
       null
     ]
   },
-  "hash": "4082d7cd6c4fe1ce466b7c9c276b46a09e9933d32a206f828167e239e4e3f793"
+  "hash": "4ada286ea6654f8d0421df3fd1b228d1187928cc4cdabe087a6f737efb21e12d"
 }
