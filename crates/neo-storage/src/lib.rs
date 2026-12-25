@@ -10,14 +10,114 @@ mod openlist;
 mod path;
 mod webdav;
 
-use std::{collections::HashSet, fs::File, path::PathBuf, sync::Arc};
+use std::{
+    collections::HashSet,
+    fs::File,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use futures_util::{StreamExt, stream::FuturesUnordered};
 
-pub use local::LocalStorage;
 pub use openlist::OpenListStorage;
 pub use path::{PathError, RawPath};
 pub use webdav::WebDavStorage;
+
+#[derive(Debug, Clone)]
+pub struct LocalStorage {
+    pub(crate) root: PathBuf,
+}
+
+impl LocalStorage {
+    /// `root` must be absolute. It is not checked here, because a root that
+    /// is missing at startup (an unmounted disk) may appear later. The root
+    /// path itself is trusted config, so a symlink there is followed.
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self { root: root.into() }
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    async fn blocking<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&Self) -> Result<T, StorageError> + Send + 'static,
+    ) -> Result<T, StorageError> {
+        let this = self.clone();
+        tokio::task::spawn_blocking(move || f(&this))
+            .await
+            .map_err(|e| StorageError::Unavailable(format!("blocking task failed: {e}")))?
+    }
+}
+
+#[async_trait::async_trait]
+impl Storage for LocalStorage {
+    async fn list(&self, dir: &RawPath) -> Result<Vec<Entry>, StorageError> {
+        let dir = dir.clone();
+        self.blocking(move |s| s.list_blocking(&dir)).await
+    }
+
+    async fn stat(&self, path: &RawPath) -> Result<Entry, StorageError> {
+        let path = path.clone();
+        self.blocking(move |s| s.stat_blocking(&path)).await
+    }
+
+    async fn source(&self, path: &RawPath) -> Result<Source, StorageError> {
+        let path = path.clone();
+        self.blocking(move |s| s.file_blocking(&path))
+            .await
+            .map(Source::LocalFile)
+    }
+
+    async fn access(&self, path: &RawPath) -> Result<Access, StorageError> {
+        let path = path.clone();
+        self.blocking(move |s| s.file_blocking(&path))
+            .await
+            .map(Access::ServeLocal)
+    }
+}
+
+pub(crate) fn unix_ms(time: SystemTime) -> Option<i64> {
+    time.duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_millis()).ok())
+}
+
+/// Validates a relative path for UTF-8 remote backends (OpenList, WebDAV),
+/// rejecting backslashes that servers may interpret as path separators.
+pub(crate) fn remote_rel<'a>(rel: &'a RawPath, label: &str) -> Result<&'a str, StorageError> {
+    let rel = std::str::from_utf8(rel.as_bytes())
+        .map_err(|_| StorageError::Upstream("not a UTF-8 path".into()))?;
+    if rel.contains('\\') {
+        return Err(StorageError::Upstream(format!("backslash in {label} path")));
+    }
+    Ok(rel)
+}
+
+pub(crate) fn with_file_name(mut entry: Entry, path: &RawPath) -> Entry {
+    if let Some(name) = path.file_name() {
+        entry.name = name.to_vec();
+    }
+    entry
+}
+
+pub(crate) async fn open_remote_file(
+    storage: &(impl Storage + ?Sized),
+    rel: &RawPath,
+    make_opener: impl FnOnce() -> Result<Arc<dyn RemoteOpen>, StorageError>,
+) -> Result<RemoteFile, StorageError> {
+    let entry = storage.stat(rel).await?;
+    if entry.kind != EntryKind::File {
+        return Err(StorageError::NotFound);
+    }
+    Ok(RemoteFile {
+        size: entry.size,
+        mtime_ms: entry.mtime_ms,
+        opener: make_opener()?,
+    })
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EntryKind {

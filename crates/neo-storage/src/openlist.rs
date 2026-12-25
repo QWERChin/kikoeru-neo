@@ -1,17 +1,14 @@
 //! The openlist backend: a thin adapter over `openlist-client`, which does
 //! the rate limiting, caching and link handling (book/src/storage.md).
 
-use std::{
-    sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::sync::Arc;
 
 use futures_util::StreamExt;
 use openlist_client::{Client, Entry as ListEntry, ErrorKind};
 
 use crate::{
     Access, Entry, EntryKind, PartialWalk, RawPath, RemoteFile, RemoteOpen, RemoteResponse, Source,
-    Storage, StorageError, WalkEntry,
+    Storage, StorageError, WalkEntry, open_remote_file, remote_rel, unix_ms, with_file_name,
 };
 
 #[derive(Debug, Clone)]
@@ -37,18 +34,7 @@ impl OpenListStorage {
         if rel.is_root() {
             return Ok(self.base.clone());
         }
-        // OpenList names are text. A raw path that is not UTF-8 cannot have
-        // come from an OpenList listing.
-        let rel = std::str::from_utf8(rel.as_bytes())
-            .map_err(|_| StorageError::Upstream("not a UTF-8 path".into()))?;
-        // OpenList turns `\` into `/` before cleaning a path, so a name with
-        // one could reach outside the root. RawPath allows the byte because
-        // it is a Shift_JIS trail byte on local disks.
-        if rel.contains('\\') {
-            return Err(StorageError::Upstream(
-                "backslash in an OpenList path".into(),
-            ));
-        }
+        let rel = remote_rel(rel, "an OpenList")?;
         Ok(format!("{}/{rel}", self.base.trim_end_matches('/')))
     }
 
@@ -89,19 +75,14 @@ impl OpenListStorage {
     }
 
     async fn remote(&self, rel: &RawPath) -> Result<RemoteFile, StorageError> {
-        let entry = self.stat(rel).await?;
-        if entry.kind != EntryKind::File {
-            return Err(StorageError::NotFound);
-        }
-        Ok(RemoteFile {
-            size: entry.size,
-            mtime_ms: entry.mtime_ms,
-            opener: Arc::new(OpenListFile {
+        open_remote_file(self, rel, || {
+            Ok(Arc::new(OpenListFile {
                 path: self.full_path(rel)?,
                 storage: self.clone(),
                 rel: rel.clone(),
-            }),
+            }))
         })
+        .await
     }
 }
 
@@ -117,12 +98,6 @@ fn convert(entry: &ListEntry) -> Entry {
         mtime_ms: entry.modified.and_then(unix_ms),
         etag: None,
     }
-}
-
-fn unix_ms(time: SystemTime) -> Option<i64> {
-    time.duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|d| i64::try_from(d.as_millis()).ok())
 }
 
 #[async_trait::async_trait]
@@ -149,11 +124,7 @@ impl Storage for OpenListStorage {
             Ok(entry) => entry,
             Err(e) => return Err(self.error(path, &e).await),
         };
-        let mut entry = convert(&entry);
-        if let Some(name) = path.file_name() {
-            entry.name = name.to_vec();
-        }
-        Ok(entry)
+        Ok(with_file_name(convert(&entry), path))
     }
 
     async fn source(&self, path: &RawPath) -> Result<Source, StorageError> {

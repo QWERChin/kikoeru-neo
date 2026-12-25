@@ -12,13 +12,7 @@
 //! relative to the directory opened before, which gives the same
 //! guarantees because a `RawPath` has no `..`.
 
-use std::{
-    ffi::OsStr,
-    fs::File,
-    os::unix::ffi::OsStrExt,
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::{ffi::OsStr, fs::File, os::unix::ffi::OsStrExt, sync::Arc};
 
 #[cfg(target_os = "linux")]
 use rustix::{fd::AsRawFd, fs::ResolveFlags};
@@ -28,7 +22,7 @@ use rustix::{
     io::Errno,
 };
 
-use crate::{Access, Entry, EntryKind, LocalFile, RawPath, Source, Storage, StorageError};
+use crate::{Entry, EntryKind, LocalFile, LocalStorage, RawPath, StorageError};
 
 /// No symlink anywhere in the path, and no way out of the root. Magic
 /// links under /proc are symlinks too, so NO_SYMLINKS covers them.
@@ -70,23 +64,7 @@ fn walk_beneath(root: &OwnedFd, rel: &RawPath, flags: OFlags) -> Result<OwnedFd,
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct LocalStorage {
-    root: PathBuf,
-}
-
 impl LocalStorage {
-    /// `root` must be absolute. It is not checked here, because a root that
-    /// is missing at startup (an unmounted disk) may appear later. The root
-    /// path itself is trusted config, so a symlink there is followed.
-    pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
-    }
-
-    pub fn root(&self) -> &Path {
-        &self.root
-    }
-
     fn open_root(&self) -> Result<OwnedFd, StorageError> {
         rfs::open(
             &self.root,
@@ -150,7 +128,7 @@ impl LocalStorage {
         }
     }
 
-    fn list_blocking(&self, dir: &RawPath) -> Result<Vec<Entry>, StorageError> {
+    pub(crate) fn list_blocking(&self, dir: &RawPath) -> Result<Vec<Entry>, StorageError> {
         let root = self.open_root()?;
         let fd = self.open_beneath(&root, dir, OFlags::DIRECTORY | OFlags::RDONLY)?;
         let mut reader = Dir::read_from(&fd).map_err(|e| self.errno(dir, e))?;
@@ -207,7 +185,7 @@ impl LocalStorage {
         ))
     }
 
-    fn stat_blocking(&self, rel: &RawPath) -> Result<Entry, StorageError> {
+    pub(crate) fn stat_blocking(&self, rel: &RawPath) -> Result<Entry, StorageError> {
         let root = self.open_root()?;
         let (Some(parent), Some(name)) = (rel.parent(), rel.file_name()) else {
             let stat = rfs::fstat(&root).map_err(|e| self.errno(rel, e))?;
@@ -220,7 +198,7 @@ impl LocalStorage {
     }
 
     #[cfg(target_os = "linux")]
-    fn file_blocking(&self, rel: &RawPath) -> Result<LocalFile, StorageError> {
+    pub(crate) fn file_blocking(&self, rel: &RawPath) -> Result<LocalFile, StorageError> {
         let root = self.open_root()?;
         // An O_PATH handle has no open-time side effects, which a FIFO or a
         // device would have, so the type is checked before reading.
@@ -252,7 +230,7 @@ impl LocalStorage {
     /// is opened non-blocking so that a FIFO swapped in meanwhile cannot
     /// hang the open. The open file must be the inode that was checked.
     #[cfg(not(target_os = "linux"))]
-    fn file_blocking(&self, rel: &RawPath) -> Result<LocalFile, StorageError> {
+    pub(crate) fn file_blocking(&self, rel: &RawPath) -> Result<LocalFile, StorageError> {
         self.file_by_walking(rel)
     }
 
@@ -291,43 +269,6 @@ impl LocalStorage {
             size: meta.size.unwrap_or(0),
             mtime_ms: meta.mtime_ms,
         })
-    }
-
-    async fn blocking<T: Send + 'static>(
-        &self,
-        f: impl FnOnce(&Self) -> Result<T, StorageError> + Send + 'static,
-    ) -> Result<T, StorageError> {
-        let this = self.clone();
-        tokio::task::spawn_blocking(move || f(&this))
-            .await
-            .map_err(|e| StorageError::Unavailable(format!("blocking task failed: {e}")))?
-    }
-}
-
-#[async_trait::async_trait]
-impl Storage for LocalStorage {
-    async fn list(&self, dir: &RawPath) -> Result<Vec<Entry>, StorageError> {
-        let dir = dir.clone();
-        self.blocking(move |s| s.list_blocking(&dir)).await
-    }
-
-    async fn stat(&self, path: &RawPath) -> Result<Entry, StorageError> {
-        let path = path.clone();
-        self.blocking(move |s| s.stat_blocking(&path)).await
-    }
-
-    async fn source(&self, path: &RawPath) -> Result<Source, StorageError> {
-        let path = path.clone();
-        self.blocking(move |s| s.file_blocking(&path))
-            .await
-            .map(Source::LocalFile)
-    }
-
-    async fn access(&self, path: &RawPath) -> Result<Access, StorageError> {
-        let path = path.clone();
-        self.blocking(move |s| s.file_blocking(&path))
-            .await
-            .map(Access::ServeLocal)
     }
 }
 
