@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
+import { mockRequests as requests, navigate, signIn } from './helpers';
 import { stubShell } from './shell-stub';
 
 // The 网络代理 section of the settings page in mock mode. The mock starts
@@ -8,28 +9,9 @@ import { stubShell } from './shell-stub';
 
 const DESKTOP_NOTE = '桌面版不会自动使用系统代理';
 
-async function signIn(page: Page, name = 'admin') {
-	await page.goto('/login');
-	await page.getByRole('textbox', { name: '用户名' }).fill(name);
-	await page.getByLabel('密码').fill('any password');
-	await page.getByRole('button', { name: '登录' }).click();
-	await expect(page.getByRole('heading', { name: '资料库', level: 1 })).toBeVisible();
-}
-
-async function navigate(page: Page, label: string) {
-	await page.getByRole('navigation', { name: '主导航' }).getByRole('link', { name: label, exact: true }).click();
-	await expect(page.getByRole('heading', { name: label, level: 1 })).toBeVisible();
-}
-
 const section = (page: Page) => page.getByRole('region', { name: '网络代理' });
 const field = (page: Page) => section(page).getByRole('textbox', { name: '元数据代理' });
 const button = (page: Page, name: string) => section(page).getByRole('button', { name });
-
-const requests = (page: Page, key: string) =>
-	page.evaluate(
-		(k) => (globalThis as { __kikoeruMockRequests?: Record<string, number> }).__kikoeruMockRequests?.[k] ?? 0,
-		key
-	);
 
 async function openSection(page: Page) {
 	await signIn(page);

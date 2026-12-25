@@ -1,36 +1,14 @@
-import { mkdirSync } from 'node:fs';
-import { join } from 'node:path';
-import { expect, test, type Page, type TestInfo } from '@playwright/test';
-
-async function signIn(page: Page) {
-	await page.goto('/login');
-	await page.getByRole('textbox', { name: '用户名' }).fill('admin');
-	await page.getByLabel('密码').fill('any password');
-	await page.getByRole('button', { name: '登录' }).click();
-	await expect(page.getByRole('heading', { name: '资料库', level: 1 })).toBeVisible();
-}
+import { expect, test, type Page } from '@playwright/test';
+import { mockRequests, openSettingsLink, shotter, signIn } from './helpers';
 
 async function openForm(page: Page) {
-	await page.locator('a[href="/settings"]:visible').first().click();
-	await expect(page.getByRole('heading', { name: '设置', level: 1 })).toBeVisible();
+	await openSettingsLink(page);
 	await page.getByRole('button', { name: '修改密码' }).click();
 	return page.getByRole('form', { name: '修改密码' });
 }
 
-async function shot(page: Page, testInfo: TestInfo, name: string) {
-	const dir = process.env.KIKOERU_MOCK_SCREENSHOTS;
-	if (!dir) return;
-	mkdirSync(dir, { recursive: true });
-	await page.screenshot({ path: join(dir, `password-${name}-${testInfo.project.name}.png`) });
-}
-
-const requests = (page: Page) =>
-	page.evaluate(
-		() =>
-			(globalThis as { __kikoeruMockRequests?: Record<string, number> }).__kikoeruMockRequests?.[
-				'PUT /auth/password'
-			] ?? 0
-	);
+const shot = shotter('password');
+const requests = (page: Page) => mockRequests(page, 'PUT /auth/password');
 
 test('the form checks the new password before asking the server', async ({ page }, testInfo) => {
 	await signIn(page);

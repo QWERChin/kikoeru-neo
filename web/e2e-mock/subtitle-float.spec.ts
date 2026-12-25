@@ -1,6 +1,5 @@
-import { mkdirSync } from 'node:fs';
-import { join } from 'node:path';
-import { expect, test, type Page, type TestInfo } from '@playwright/test';
+import { expect, test, type Page } from '@playwright/test';
+import { shotter, signIn } from './helpers';
 
 // The floating subtitle card that shows the current line of an audio track
 // on the pages other than the player page. Tr01 in the mock has a subtitle
@@ -13,19 +12,10 @@ const tracks = (page: Page) => page.getByRole('list', { name: '曲目' });
 const savedPrefs = (page: Page) =>
 	page.evaluate(() => JSON.parse(localStorage.getItem('kikoeru-neo.subtitle-float') ?? 'null'));
 
-async function shot(page: Page, testInfo: TestInfo, name: string) {
-	const dir = process.env.KIKOERU_MOCK_SCREENSHOTS;
-	if (!dir) return;
-	mkdirSync(dir, { recursive: true });
-	await page.screenshot({ path: join(dir, `subtitle-float-${name}-${testInfo.project.name}.png`) });
-}
+const shot = shotter('subtitle-float');
 
 async function playTr01(page: Page) {
-	await page.goto('/login');
-	await page.getByRole('textbox', { name: '用户名' }).fill('admin');
-	await page.getByLabel('密码').fill('any password');
-	await page.getByRole('button', { name: '登录' }).click();
-	await expect(page.getByRole('heading', { name: '资料库', level: 1 })).toBeVisible();
+	await signIn(page);
 	await page.goto('/works/12');
 	await tracks(page).getByRole('button', { name: /^Tr01\.mp3/ }).click();
 	await expect(miniPlayer(page)).toContainText('Tr01');

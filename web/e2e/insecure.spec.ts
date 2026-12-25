@@ -9,6 +9,7 @@ import {
 import type { ProgressRequest, WorkDetail } from '../src/lib/api/types';
 import { login, waitForTask, workByCode } from './api';
 import { ADMIN, INSECURE_CONTROL, PLAYBACK_BASE_URL, playbackUser } from './env';
+import { openFolder } from './helpers';
 import { MAIN_TRACKS, MAIN_WORK, ROOT_B, VIDEO_WORK } from './media-library';
 
 // The core flows on an origin that is not a secure context, which is what
@@ -84,11 +85,6 @@ const listener = (testInfo: TestInfo) => playbackUser(testInfo.project.name);
 const miniPlayer = (page: Page) => page.getByRole('region', { name: '迷你播放条' });
 const trackList = (page: Page) => page.getByRole('list', { name: '曲目' });
 const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-
-async function openFolder(page: Page, name: string) {
-	const folder = trackList(page).getByRole('button', { name: new RegExp(`^${escape(name)}`) });
-	if ((await folder.getAttribute('aria-expanded')) === 'false') await folder.click();
-}
 
 function trackButton(page: Page, path: string) {
 	const name = path.slice(path.lastIndexOf('/') + 1);

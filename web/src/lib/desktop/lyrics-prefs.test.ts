@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { memoryStorage, throwingStorage as throwing } from '../test/storage';
 import {
 	DEFAULT_LYRICS_PREFS,
 	MAX_SIZE,
@@ -8,14 +9,6 @@ import {
 	resized,
 	writeLyricsPrefs
 } from './lyrics-prefs';
-
-function memoryStorage(initial: Record<string, string> = {}) {
-	const data = new Map(Object.entries(initial));
-	return {
-		getItem: (key: string) => data.get(key) ?? null,
-		setItem: (key: string, value: string) => void data.set(key, value)
-	};
-}
 
 describe('lyrics text', () => {
 	it('grows and shrinks in steps inside the window', () => {
@@ -45,14 +38,6 @@ describe('lyrics preferences', () => {
 		expect(readLyricsPrefs(memoryStorage({ [key]: '{"size":200,"color":"red"}' }))).toEqual(
 			DEFAULT_LYRICS_PREFS
 		);
-		const throwing = {
-			getItem: () => {
-				throw new Error('blocked');
-			},
-			setItem: () => {
-				throw new Error('blocked');
-			}
-		};
 		expect(readLyricsPrefs(throwing)).toEqual(DEFAULT_LYRICS_PREFS);
 		expect(() => writeLyricsPrefs(DEFAULT_LYRICS_PREFS, throwing)).not.toThrow();
 	});

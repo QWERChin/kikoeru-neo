@@ -1,23 +1,9 @@
-import { mkdirSync } from 'node:fs';
-import { join } from 'node:path';
-import { expect, test, type Page, type TestInfo } from '@playwright/test';
+import { expect, test, type Page } from '@playwright/test';
+import { navigate, shotter, signIn } from './helpers';
 
 // The M4 admin pages in mock mode. Mock scans move through their stages in
 // about 8 seconds and start background probes (src/lib/api/mock-tasks.ts).
 // Every test loads the app afresh, so the mock state starts from the samples.
-
-async function signIn(page: Page, name = 'admin') {
-	await page.goto('/login');
-	await page.getByRole('textbox', { name: '用户名' }).fill(name);
-	await page.getByLabel('密码').fill('any password');
-	await page.getByRole('button', { name: '登录' }).click();
-	await expect(page.getByRole('heading', { name: '资料库', level: 1 })).toBeVisible();
-}
-
-async function navigate(page: Page, label: string) {
-	await page.getByRole('navigation', { name: '主导航' }).getByRole('link', { name: label, exact: true }).click();
-	await expect(page.getByRole('heading', { name: label, level: 1 })).toBeVisible();
-}
 
 async function openSettings(page: Page) {
 	await signIn(page);
@@ -25,13 +11,7 @@ async function openSettings(page: Page) {
 	await expect(page.getByRole('list', { name: '媒体库状态' }).getByRole('listitem')).toHaveCount(3);
 }
 
-async function shot(page: Page, testInfo: TestInfo, name: string, target?: ReturnType<Page['locator']>) {
-	const dir = process.env.KIKOERU_MOCK_SCREENSHOTS;
-	if (!dir) return;
-	mkdirSync(dir, { recursive: true });
-	await target?.scrollIntoViewIfNeeded();
-	await page.screenshot({ path: join(dir, `m4-${name}-${testInfo.project.name}.png`) });
-}
+const shot = shotter('m4');
 
 // A ListPicker field: its trigger button, and the sheet it opens.
 const pickerButton = (page: Page, label: string) => page.getByRole('button', { name: new RegExp(`^${label}`) });

@@ -1,6 +1,5 @@
-import { mkdirSync } from 'node:fs';
-import { join } from 'node:path';
-import { expect, test, type Page, type TestInfo } from '@playwright/test';
+import { expect, test, type Page } from '@playwright/test';
+import { shotter, signIn } from './helpers';
 
 // The floating video window that keeps a video in view after the player
 // page is left. The mp4 comes from mock-video.ts, and the shared media
@@ -12,20 +11,11 @@ const miniPlayer = (page: Page) => page.getByRole('region', { name: '迷你播�
 const videoTime = (page: Page) =>
 	page.locator('media-player video').evaluate((el: HTMLVideoElement) => el.currentTime);
 
-async function shot(page: Page, testInfo: TestInfo, name: string) {
-	const dir = process.env.KIKOERU_MOCK_SCREENSHOTS;
-	if (!dir) return;
-	mkdirSync(dir, { recursive: true });
-	await page.screenshot({ path: join(dir, `m6-${name}-${testInfo.project.name}.png`) });
-}
+const shot = shotter('m6');
 
 /** Plays the mp4 on the player page, then goes back to the detail page. */
 async function floatVideo(page: Page) {
-	await page.goto('/login');
-	await page.getByRole('textbox', { name: '用户名' }).fill('admin');
-	await page.getByLabel('密码').fill('any password');
-	await page.getByRole('button', { name: '登录' }).click();
-	await expect(page.getByRole('heading', { name: '资料库', level: 1 })).toBeVisible();
+	await signIn(page);
 	await page.goto('/works/12');
 	const tracks = page.getByRole('list', { name: '曲目' });
 	await tracks.getByRole('button', { name: /^映像/ }).click();

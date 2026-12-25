@@ -1,9 +1,8 @@
-import { mkdirSync } from 'node:fs';
-import { join } from 'node:path';
 import { expect, test, type APIRequestContext, type Page, type TestInfo } from '@playwright/test';
 import type { WorkDetail } from '../src/lib/api/types';
 import { dropTranscodeCache, login, workByCode } from './api';
 import { PLAYBACK_BASE_URL, playbackUser } from './env';
+import { openFolder, shotter, signIn as signInAs } from './helpers';
 import { AMBIGUOUS_WORK, CUES, IMPORTED_WORK, MAIN_TRACKS, MAIN_WORK } from './media-library';
 
 // Plays the media that scan.setup.ts scanned, on the playback server. Each
@@ -20,14 +19,7 @@ function user(testInfo: TestInfo) {
 	return playbackUser(testInfo.project.name);
 }
 
-async function signIn(page: Page, testInfo: TestInfo) {
-	const { name, password } = user(testInfo);
-	await page.goto('/login');
-	await page.getByRole('textbox', { name: '用户名' }).fill(name);
-	await page.getByLabel('密码').fill(password);
-	await page.getByRole('button', { name: '登录' }).click();
-	await expect(page.getByRole('heading', { name: '资料库', level: 1 })).toBeVisible();
-}
+const signIn = (page: Page, testInfo: TestInfo) => signInAs(page, user(testInfo));
 
 async function api(request: APIRequestContext, testInfo: TestInfo): Promise<Headers> {
 	return login(request, user(testInfo));
@@ -38,12 +30,7 @@ async function clearProgress(request: APIRequestContext, headers: Headers, work:
 	expect(response.status()).toBe(204);
 }
 
-async function shot(page: Page, testInfo: TestInfo, name: string) {
-	const dir = process.env.KIKOERU_E2E_SCREENSHOTS;
-	if (!dir) return;
-	mkdirSync(dir, { recursive: true });
-	await page.screenshot({ path: join(dir, `m2-e2e-${name}-${testInfo.project.name}.png`) });
-}
+const shot = shotter('m2-e2e');
 
 const miniPlayer = (page: Page) => page.getByRole('region', { name: '迷你播放条' });
 const trackList = (page: Page) => page.getByRole('list', { name: '曲目' });
@@ -62,11 +49,6 @@ async function openWork(page: Page, work: WorkDetail) {
 	await page.getByRole('link', { name: new RegExp(escape(work.title)) }).first().click();
 	await expect(page).toHaveURL(new RegExp(`/works/${work.id}$`));
 	await expect(page.getByRole('heading', { name: work.title, level: 1 })).toBeVisible();
-}
-
-async function openFolder(page: Page, name: string) {
-	const folder = trackList(page).getByRole('button', { name: new RegExp(`^${escape(name)}`) });
-	if ((await folder.getAttribute('aria-expanded')) === 'false') await folder.click();
 }
 
 function trackButton(page: Page, path: string) {

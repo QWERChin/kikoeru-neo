@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import trackVideo from '../../../../contract/m6/track-video.json';
 import type { TrackItem } from '../api/types';
+import { memoryStorage, throwingStorage } from '../test/storage';
 import { nearestCorner, presentation, readCorner, slotStyle, videoAspect, videoView, writeCorner } from './video.svelte';
 
 describe('presentation', () => {
@@ -61,26 +62,17 @@ describe('nearestCorner', () => {
 
 describe('corner storage', () => {
 	it('reads back a saved corner and falls back otherwise', () => {
-		const data: Record<string, string> = {};
-		const storage = { getItem: (k: string) => data[k] ?? null, setItem: (k: string, v: string) => void (data[k] = v) };
+		const storage = memoryStorage();
 		expect(readCorner(storage)).toBe('bottom-right');
 		writeCorner('top-left', storage);
 		expect(readCorner(storage)).toBe('top-left');
-		data['kikoeru-neo.video-corner'] = 'middle';
+		storage.data['kikoeru-neo.video-corner'] = 'middle';
 		expect(readCorner(storage)).toBe('bottom-right');
 	});
 
 	it('survives storage that throws', () => {
-		const broken = {
-			getItem: () => {
-				throw new Error('blocked');
-			},
-			setItem: () => {
-				throw new Error('blocked');
-			}
-		};
-		expect(readCorner(broken)).toBe('bottom-right');
-		expect(() => writeCorner('top-left', broken)).not.toThrow();
+		expect(readCorner(throwingStorage)).toBe('bottom-right');
+		expect(() => writeCorner('top-left', throwingStorage)).not.toThrow();
 	});
 });
 

@@ -1,6 +1,5 @@
-import { mkdirSync } from 'node:fs';
-import { join } from 'node:path';
-import { expect, test, type Page, type TestInfo } from '@playwright/test';
+import { expect, test, type Page } from '@playwright/test';
+import { shotter, signIn } from './helpers';
 
 // The video tracks mock.ts adds to the sample work 12: the M6 sample mkv,
 // which needs HLS, and a direct-play mp4. mock-video.ts generates both with
@@ -8,11 +7,7 @@ import { expect, test, type Page, type TestInfo } from '@playwright/test';
 const SAMPLE_TOKEN = 'eyJhbGciOiJIUzI1NiJ9.media.signature';
 
 async function openVideoFolder(page: Page) {
-	await page.goto('/login');
-	await page.getByRole('textbox', { name: '用户名' }).fill('admin');
-	await page.getByLabel('密码').fill('any password');
-	await page.getByRole('button', { name: '登录' }).click();
-	await expect(page.getByRole('heading', { name: '资料库', level: 1 })).toBeVisible();
+	await signIn(page);
 	await page.goto('/works/12');
 	const tracks = page.getByRole('list', { name: '曲目' });
 	await tracks.getByRole('button', { name: /^映像/ }).click();
@@ -24,12 +19,7 @@ async function openPlayer(page: Page) {
 	await expect(page).toHaveURL(/\/player$/);
 }
 
-async function shot(page: Page, testInfo: TestInfo, name: string) {
-	const dir = process.env.KIKOERU_MOCK_SCREENSHOTS;
-	if (!dir) return;
-	mkdirSync(dir, { recursive: true });
-	await page.screenshot({ path: join(dir, `m6-${name}-${testInfo.project.name}.png`) });
-}
+const shot = shotter('m6');
 
 /**
  * The fallback font files themselves, e.g. fallback-cjk.AbC123.woff2 in a

@@ -1,47 +1,21 @@
-import { mkdirSync } from 'node:fs';
-import { join } from 'node:path';
-import { expect, test, type Locator, type Page, type TestInfo } from '@playwright/test';
+import { expect, test, type Page } from '@playwright/test';
+import { box, mockRequests, shotter, signIn } from './helpers';
 
 // The work detail page's layout and its progress actions. 示例作品一 (work 12)
 // has saved progress, tags and a review in the samples.
-
-async function signIn(page: Page, name = 'admin') {
-	await page.goto('/login');
-	await page.getByRole('textbox', { name: '用户名' }).fill(name);
-	await page.getByLabel('密码').fill('any password');
-	await page.getByRole('button', { name: '登录' }).click();
-	await expect(page.getByRole('heading', { name: '资料库', level: 1 })).toBeVisible();
-}
 
 async function openWork(page: Page) {
 	await page.goto('/works/12');
 	await expect(page.getByRole('heading', { name: '曲目' })).toBeVisible();
 }
 
-async function shot(page: Page, testInfo: TestInfo, name: string) {
-	const dir = process.env.KIKOERU_MOCK_SCREENSHOTS;
-	if (!dir) return;
-	mkdirSync(dir, { recursive: true });
-	await page.screenshot({ path: join(dir, `detail-${name}-${testInfo.project.name}.png`) });
-}
-
-async function box(locator: Locator) {
-	const b = await locator.boundingBox();
-	if (!b) throw new Error('not rendered');
-	return b;
-}
+const shot = shotter('detail');
 
 const cover = (page: Page) => page.getByRole('article').locator(':scope > *').first();
 const title = (page: Page) => page.getByRole('heading', { level: 1 });
 const region = (page: Page, name: string) => page.getByRole('region', { name, exact: true });
 // The mock answers inside the page, so its own counter stands in for the network log.
-const deletes = (page: Page) =>
-	page.evaluate(
-		() =>
-			(globalThis as { __kikoeruMockRequests?: Record<string, number> }).__kikoeruMockRequests?.[
-				'DELETE /me/progress/12'
-			] ?? 0
-	);
+const deletes = (page: Page) => mockRequests(page, 'DELETE /me/progress/12');
 
 test('wide windows line the groups up with the cover and the info columns', async ({ page }, testInfo) => {
 	test.skip(testInfo.project.name !== 'desktop', 'the two columns only exist on wide windows');

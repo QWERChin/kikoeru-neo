@@ -2,6 +2,7 @@ import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { expect, test, type Page } from '@playwright/test';
 import { ADMIN, LISTENER, PAGE_SIZE, WORK_COUNT } from './env';
+import { signIn as login } from './helpers';
 
 const PAGE_COUNT = Math.ceil(WORK_COUNT / PAGE_SIZE);
 
@@ -10,12 +11,8 @@ function workTitle(n: number): string {
 }
 
 async function signIn(page: Page, user: { name: string; password: string }) {
-	await page.goto('/login');
-	await page.getByRole('textbox', { name: '用户名' }).fill(user.name);
-	await page.getByLabel('密码').fill(user.password);
-	await page.getByRole('button', { name: '登录' }).click();
+	await login(page, user);
 	await expect(page).toHaveURL(/\/library$/);
-	await expect(page.getByRole('heading', { name: '资料库', level: 1 })).toBeVisible();
 }
 
 function card(page: Page, n: number) {

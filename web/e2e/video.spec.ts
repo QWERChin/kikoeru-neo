@@ -1,9 +1,8 @@
-import { mkdirSync } from 'node:fs';
-import { join } from 'node:path';
 import { expect, test, type Page, type TestInfo } from '@playwright/test';
 import type { TrackFont, WorkDetail } from '../src/lib/api/types';
 import { getJson, login, workByCode } from './api';
 import { PLAYBACK_BASE_URL, playbackUser } from './env';
+import { shotter, signIn as signInAs } from './helpers';
 import { VIDEO_WORK } from './media-library';
 
 // Plays the generated video work on the playback server: a direct mp4 with
@@ -24,14 +23,7 @@ function watchCsp(page: Page): string[] {
 	return violations;
 }
 
-async function signIn(page: Page, testInfo: TestInfo) {
-	const { name, password } = playbackUser(testInfo.project.name);
-	await page.goto('/login');
-	await page.getByRole('textbox', { name: '用户名' }).fill(name);
-	await page.getByLabel('密码').fill(password);
-	await page.getByRole('button', { name: '登录' }).click();
-	await expect(page.getByRole('heading', { name: '资料库', level: 1 })).toBeVisible();
-}
+const signIn = (page: Page, testInfo: TestInfo) => signInAs(page, playbackUser(testInfo.project.name));
 
 async function openVideoWork(page: Page, work: WorkDetail) {
 	await page.goto(`/works/${work.id}`);
@@ -46,12 +38,7 @@ async function openPlayer(page: Page) {
 	await expect(page).toHaveURL(/\/player$/);
 }
 
-async function shot(page: Page, testInfo: TestInfo, name: string) {
-	const dir = process.env.KIKOERU_E2E_SCREENSHOTS;
-	if (!dir) return;
-	mkdirSync(dir, { recursive: true });
-	await page.screenshot({ path: join(dir, `m6-e2e-${name}-${testInfo.project.name}.png`) });
-}
+const shot = shotter('m6-e2e');
 
 const media = (page: Page) => page.locator('media-player');
 const videoTime = (page: Page) =>
