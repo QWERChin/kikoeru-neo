@@ -18,18 +18,210 @@ const HEIGHT: f64 = 160.0;
 /// Windows taskbar and the macOS Dock at their usual sizes.
 const BOTTOM_GAP: f64 = 120.0;
 
+#[derive(Debug, Default)]
+struct LinesState {
+    /// Label of the sole playing main window allowed to publish lyrics lines.
+    /// `None` while the picker is showing or before a playing window opens.
+    active_window: Option<String>,
+    lines: Option<LyricsLines>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum WindowPhase {
+    /// No lyrics window exists and none is scheduled to reopen.
+    #[default]
+    Closed,
+    /// A lyrics window with this generation is open and live.
+    Open { generation: u64 },
+    /// `destroy()` was requested for `generation` and `WindowEvent::Destroyed`
+    /// has not yet fired. `desired_open` tracks subsequent toggles so parity
+    /// converges once destruction completes.
+    Destroying { generation: u64, desired_open: bool },
+    /// `WindowEvent::Destroyed` completed with `desired_open == true` and an
+    /// off-event-loop task for `ticket` is scheduled to open the replacement.
+    Reopening { ticket: u64, desired_open: bool },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToggleStep {
+    Open { generation: u64 },
+    Destroy { generation: u64 },
+    Deferred,
+}
+
+#[derive(Debug, Default)]
+struct ToggleState {
+    next_id: u64,
+    phase: WindowPhase,
+}
+
+impl ToggleState {
+    fn alloc_id(&mut self) -> u64 {
+        self.next_id += 1;
+        self.next_id
+    }
+
+    fn plan_toggle(&mut self, window_present: bool) -> ToggleStep {
+        match self.phase {
+            WindowPhase::Closed => {
+                let generation = self.alloc_id();
+                if window_present {
+                    ToggleStep::Destroy { generation }
+                } else {
+                    ToggleStep::Open { generation }
+                }
+            }
+            WindowPhase::Open { generation } => {
+                if window_present {
+                    ToggleStep::Destroy { generation }
+                } else {
+                    // The window was already removed from Tauri's registry
+                    // (e.g. closed externally just before `on_destroyed` ran).
+                    let generation = self.alloc_id();
+                    ToggleStep::Open { generation }
+                }
+            }
+            WindowPhase::Destroying {
+                generation,
+                desired_open,
+            } => {
+                self.phase = WindowPhase::Destroying {
+                    generation,
+                    desired_open: !desired_open,
+                };
+                ToggleStep::Deferred
+            }
+            WindowPhase::Reopening {
+                ticket,
+                desired_open,
+            } => {
+                self.phase = WindowPhase::Reopening {
+                    ticket,
+                    desired_open: !desired_open,
+                };
+                ToggleStep::Deferred
+            }
+        }
+    }
+
+    fn commit_open(&mut self, generation: u64) {
+        self.phase = WindowPhase::Open { generation };
+    }
+
+    fn commit_destroy(&mut self, generation: u64) {
+        self.phase = WindowPhase::Destroying {
+            generation,
+            desired_open: false,
+        };
+    }
+
+    fn close_for_switch(&mut self, window_present: bool) -> bool {
+        match self.phase {
+            WindowPhase::Open { generation } => {
+                if window_present {
+                    self.phase = WindowPhase::Destroying {
+                        generation,
+                        desired_open: false,
+                    };
+                    true
+                } else {
+                    self.phase = WindowPhase::Closed;
+                    false
+                }
+            }
+            WindowPhase::Destroying { generation, .. } => {
+                self.phase = WindowPhase::Destroying {
+                    generation,
+                    desired_open: false,
+                };
+                false
+            }
+            WindowPhase::Reopening { ticket, .. } => {
+                self.phase = WindowPhase::Reopening {
+                    ticket,
+                    desired_open: false,
+                };
+                false
+            }
+            WindowPhase::Closed => window_present,
+        }
+    }
+
+    fn on_destroyed(&mut self, generation: u64) -> Option<u64> {
+        match self.phase {
+            WindowPhase::Destroying {
+                generation: current,
+                desired_open,
+            } if current == generation => {
+                if desired_open {
+                    let ticket = self.alloc_id();
+                    self.phase = WindowPhase::Reopening {
+                        ticket,
+                        desired_open: true,
+                    };
+                    Some(ticket)
+                } else {
+                    self.phase = WindowPhase::Closed;
+                    None
+                }
+            }
+            WindowPhase::Open {
+                generation: current,
+            } if current == generation => {
+                self.phase = WindowPhase::Closed;
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn begin_reopen(&mut self, ticket: u64) -> Option<u64> {
+        match self.phase {
+            WindowPhase::Reopening {
+                ticket: current,
+                desired_open,
+            } if current == ticket => {
+                if desired_open {
+                    Some(self.alloc_id())
+                } else {
+                    self.phase = WindowPhase::Closed;
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn abort_reopen(&mut self, ticket: u64) {
+        if matches!(
+            self.phase,
+            WindowPhase::Reopening {
+                ticket: current,
+                ..
+            } if current == ticket
+        ) {
+            self.phase = WindowPhase::Closed;
+        }
+    }
+}
+
 /// The latest lines, so a window opened between two changes starts with
 /// them. A new window always starts unlocked.
 #[derive(Default)]
 pub struct Lyrics {
-    lines: Mutex<Option<LyricsLines>>,
-    /// Held from looking the window up until it is created or destroyed.
-    /// Tauri registers the label only once the window exists, so two quick
-    /// toggles could otherwise each create one.
-    toggling: Mutex<()>,
+    /// Held across storing `lines` and emitting `lyrics-lines`, and across
+    /// `activate`/`forget`, so emitted events strictly match store order and
+    /// stale outgoing windows cannot write or emit after a mode switch.
+    /// Lock order: always `emitting` before `lines`; never combined with `toggling`.
+    emitting: Mutex<()>,
+    lines: Mutex<LinesState>,
+    /// Held from looking the window up until it is created, destroyed, or
+    /// updated in `ToggleState`. Tracks async `destroy()` completion so rapid
+    /// toggles converge to exact odd/even parity.
+    toggling: Mutex<ToggleState>,
 }
 
-fn open<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
+fn open<R: Runtime>(app: &AppHandle<R>, generation: u64) -> Result<(), String> {
     let mut builder = WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App(PAGE.into()))
         .title("kikoeru-neo 桌面歌词")
         .inner_size(WIDTH, HEIGHT)
@@ -39,6 +231,7 @@ fn open<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
         .always_on_top(true)
         .skip_taskbar(true)
         .resizable(false)
+        .maximizable(false)
         .focused(false)
         // The page is bundled and has nothing to link to.
         .on_navigation(|url| url.scheme() == "tauri" || url.host_str() == Some("tauri.localhost"));
@@ -50,30 +243,108 @@ fn open<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
             origin.y + size.height - HEIGHT - BOTTOM_GAP,
         );
     }
-    builder
+    let window = builder
         .build()
         .map_err(|e| format!("无法打开桌面歌词：{e}"))?;
+    let handle = app.clone();
+    window.on_window_event(move |event| {
+        if matches!(event, tauri::WindowEvent::Destroyed) {
+            on_destroyed(&handle, generation);
+        }
+    });
     Ok(())
 }
 
-/// Drops the latest lines when the page that sent them goes away, so a
-/// window opened from the picker does not show a track nobody plays.
+fn on_destroyed<R: Runtime>(app: &AppHandle<R>, generation: u64) {
+    let reopen_ticket = {
+        let lyrics = app.state::<Lyrics>();
+        let mut state = lyrics.toggling.lock().expect("lyrics mutex poisoned");
+        state.on_destroyed(generation)
+    };
+    if let Some(ticket) = reopen_ticket {
+        // Off the event loop: creating a webview inside a window event
+        // handler deadlocks WebView2 on Windows (book/src/desktop.md).
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            if let Err(e) = finish_reopen(&app, ticket) {
+                tracing::warn!(error = %e, "cannot reopen the lyrics window");
+            }
+        });
+    }
+}
+
+fn finish_reopen<R: Runtime>(app: &AppHandle<R>, ticket: u64) -> Result<(), String> {
+    let lyrics = app.state::<Lyrics>();
+    let mut state = lyrics.toggling.lock().expect("lyrics mutex poisoned");
+    let Some(generation) = state.begin_reopen(ticket) else {
+        return Ok(());
+    };
+    match open(app, generation) {
+        Ok(()) => {
+            state.commit_open(generation);
+            Ok(())
+        }
+        Err(e) => {
+            state.abort_reopen(ticket);
+            Err(e)
+        }
+    }
+}
+
+/// Authorizes `window_label` as the sole playing window whose `lyrics_lines`
+/// IPCs are accepted, dropping any lines left from the previous page.
+pub fn activate<R: Runtime>(app: &AppHandle<R>, window_label: &str) {
+    let lyrics = app.state::<Lyrics>();
+    let _emitting = lyrics.emitting.lock().expect("lyrics emit mutex poisoned");
+    let mut state = lyrics.lines.lock().expect("lyrics mutex poisoned");
+    state.active_window = Some(window_label.to_owned());
+    state.lines = None;
+}
+
+/// Drops the latest lines and revokes the previous playing window when the
+/// page that sent them goes away, so a window opened from the picker does not
+/// show a track nobody plays and late IPCs from a dying webview are rejected.
 pub fn forget<R: Runtime>(app: &AppHandle<R>) {
-    *app.state::<Lyrics>()
-        .lines
-        .lock()
-        .expect("lyrics mutex poisoned") = None;
+    let lyrics = app.state::<Lyrics>();
+    let _emitting = lyrics.emitting.lock().expect("lyrics emit mutex poisoned");
+    let mut state = lyrics.lines.lock().expect("lyrics mutex poisoned");
+    state.active_window = None;
+    state.lines = None;
+}
+
+/// Closes the lyrics window during a mode switch and cancels any pending
+/// reopen so the lyrics lifecycle stays synchronized with `toggle()`.
+pub fn close<R: Runtime>(app: &AppHandle<R>) {
+    let lyrics = app.state::<Lyrics>();
+    let mut state = lyrics.toggling.lock().expect("lyrics mutex poisoned");
+    let window = app.get_webview_window(LABEL);
+    if state.close_for_switch(window.is_some())
+        && let Some(window) = window
+    {
+        let _ = window.destroy();
+    }
 }
 
 /// Opens the window, or closes it when it is open.
 pub fn toggle<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
     let lyrics = app.state::<Lyrics>();
-    let _toggling = lyrics.toggling.lock().expect("lyrics mutex poisoned");
-    match app.get_webview_window(LABEL) {
-        Some(window) => window
-            .destroy()
-            .map_err(|e| format!("无法关闭桌面歌词：{e}")),
-        None => open(app),
+    let mut state = lyrics.toggling.lock().expect("lyrics mutex poisoned");
+    let window = app.get_webview_window(LABEL);
+    match state.plan_toggle(window.is_some()) {
+        ToggleStep::Open { generation } => {
+            open(app, generation)?;
+            state.commit_open(generation);
+            Ok(())
+        }
+        ToggleStep::Destroy { generation } => {
+            let window = window.expect("destroy planned only when window is present");
+            window
+                .destroy()
+                .map_err(|e| format!("无法关闭桌面歌词：{e}"))?;
+            state.commit_destroy(generation);
+            Ok(())
+        }
+        ToggleStep::Deferred => Ok(()),
     }
 }
 
@@ -98,13 +369,38 @@ pub async fn lyrics_toggle(app: AppHandle) -> Result<(), String> {
     toggle(&app)
 }
 
+/// Stores and emits `lines` only if `caller` is the active playing window.
+/// Holding `emitting` across both store and `emit_to` ensures events arrive in
+/// exact store order and displayed lyrics converge to the latest stored lines.
+pub(crate) fn publish_lines<R: Runtime>(
+    app: &AppHandle<R>,
+    caller: &str,
+    lines: LyricsLines,
+) -> bool {
+    let lyrics = app.state::<Lyrics>();
+    let _emitting = lyrics.emitting.lock().expect("lyrics emit mutex poisoned");
+    let accepted = {
+        let mut state = lyrics.lines.lock().expect("lyrics mutex poisoned");
+        if state.active_window.as_deref() != Some(caller) {
+            false
+        } else {
+            state.lines = Some(lines.clone());
+            true
+        }
+    };
+    if accepted {
+        let _ = app.emit_to(LABEL, "lyrics-lines", lines);
+    }
+    accepted
+}
+
 #[tauri::command]
-pub fn lyrics_lines<R: Runtime>(app: AppHandle<R>, lines: LyricsLines) {
-    *app.state::<Lyrics>()
-        .lines
-        .lock()
-        .expect("lyrics mutex poisoned") = Some(lines.clone());
-    let _ = app.emit_to(LABEL, "lyrics-lines", lines);
+pub fn lyrics_lines<R: Runtime>(
+    app: AppHandle<R>,
+    window: tauri::WebviewWindow<R>,
+    lines: LyricsLines,
+) {
+    publish_lines(&app, window.label(), lines);
 }
 
 /// What the window shows when it opens.
@@ -114,6 +410,7 @@ pub fn lyrics_now<R: Runtime>(app: AppHandle<R>) -> Option<LyricsLines> {
         .lines
         .lock()
         .expect("lyrics mutex poisoned")
+        .lines
         .clone()
 }
 
@@ -139,7 +436,10 @@ mod proptest_bugs {
         },
         time::Duration,
     };
-    use tauri::test::{mock_builder, mock_context, noop_assets};
+    use tauri::{
+        Listener,
+        test::{mock_builder, mock_context, noop_assets},
+    };
 
     fn prop_config(cases: u32) -> ProptestConfig {
         ProptestConfig {
@@ -168,20 +468,58 @@ mod proptest_bugs {
 
     #[derive(Debug, Clone)]
     enum LinesOp {
-        Set(LyricsLines),
+        Set { window: usize, lines: LyricsLines },
+        Activate(usize),
         Forget,
     }
 
-    /// Commit 48ed3557: Structural regression guards for OS event-loop invariants
-    /// that cannot be directly exercised in Tauri's headless mock runtime
-    /// (Windows WebView2 deadlock on synchronous command/event-loop creation, and
-    /// macOS Dock Reopen when only the lyrics window is visible).
+    #[derive(Debug, Clone, Copy)]
+    enum ToggleEvent {
+        Toggle,
+        FinishDestroy,
+        FinishReopen,
+        ExternalClose,
+        ModeSwitchClose,
+        StaleDestroyed(u64),
+        StaleReopen(u64),
+    }
+
+    fn toggle_event_strategy() -> impl Strategy<Value = ToggleEvent> {
+        prop_oneof![
+            4 => Just(ToggleEvent::Toggle),
+            3 => Just(ToggleEvent::FinishDestroy),
+            3 => Just(ToggleEvent::FinishReopen),
+            1 => Just(ToggleEvent::ExternalClose),
+            1 => Just(ToggleEvent::ModeSwitchClose),
+            1 => (0u64..16).prop_map(ToggleEvent::StaleDestroyed),
+            1 => (0u64..16).prop_map(ToggleEvent::StaleReopen),
+        ]
+    }
+
+    /// Commit 48ed3557 + INV-A1 + A-S3: Structural regression guards for OS
+    /// event-loop invariants that cannot be directly exercised in Tauri's
+    /// headless mock runtime (Windows WebView2 deadlock on synchronous
+    /// command/event-loop creation, macOS Dock Reopen when only the lyrics
+    /// window is visible, and non-maximizable lyrics overlay).
     #[test]
     fn os_event_loop_deadlock_and_macos_reopen_invariants() {
         let lyrics_src = include_str!("lyrics.rs");
         assert!(
             lyrics_src.contains("pub async fn lyrics_toggle("),
             "lyrics_toggle must stay async to prevent Windows WebView2 deadlock (commit 48ed3557)"
+        );
+        let on_destroyed_body = lyrics_src
+            .split("fn on_destroyed<R: Runtime>")
+            .nth(1)
+            .and_then(|rest| rest.split("fn finish_reopen<R: Runtime>").next())
+            .expect("lyrics.rs must define on_destroyed");
+        assert!(
+            on_destroyed_body.contains("tauri::async_runtime::spawn"),
+            "on_destroyed must spawn reopen off the event loop to avoid Windows WebView2 deadlock"
+        );
+        assert!(
+            lyrics_src.contains(".maximizable(false)"),
+            "lyrics overlay window must not be maximizable (A-S3)"
         );
 
         let tray_src = include_str!("tray.rs");
@@ -206,39 +544,446 @@ mod proptest_bugs {
         );
     }
 
+    /// INV-A1 (DesktopLyrics.tla `DesktopLyrics_ToggleParity.cfg` 5-state trace):
+    /// Toggle #1 opens, Toggle #2 queues async destroy, Toggle #3 arrives before
+    /// `WindowEvent::Destroyed` finishes. Parity must converge to OPEN (3 = odd),
+    /// and a 4th toggle before `finish_reopen` runs must cancel reopen back to CLOSED.
+    #[test]
+    fn inv_a1_triple_toggle_during_async_destroy_converges_to_open() {
+        let mut state = ToggleState::default();
+
+        // Toggle #1: Closed -> Open(1)
+        let ToggleStep::Open { generation: g1 } = state.plan_toggle(false) else {
+            panic!("first toggle must open");
+        };
+        state.commit_open(g1);
+
+        // Toggle #2: Open(1) -> Destroying(1, desired_open = false)
+        let ToggleStep::Destroy { generation } = state.plan_toggle(true) else {
+            panic!("second toggle must request destroy");
+        };
+        assert_eq!(generation, g1);
+        state.commit_destroy(g1);
+
+        // Toggle #3 while window is STILL present in webview_windows():
+        // must NOT send a duplicate destroy; instead records desired_open = true.
+        assert_eq!(state.plan_toggle(true), ToggleStep::Deferred);
+        assert_eq!(
+            state.phase,
+            WindowPhase::Destroying {
+                generation: g1,
+                desired_open: true,
+            }
+        );
+
+        // Event loop finishes destroying g1 -> schedules off-loop reopen ticket.
+        let ticket = state
+            .on_destroyed(g1)
+            .expect("destruction with desired_open=true must schedule reopen");
+        assert_eq!(
+            state.phase,
+            WindowPhase::Reopening {
+                ticket,
+                desired_open: true,
+            }
+        );
+
+        // Spawned reopen task opens g2 -> 3 toggles converge to OPEN.
+        let g2 = state
+            .begin_reopen(ticket)
+            .expect("reopen ticket must produce a fresh generation");
+        assert_ne!(g2, g1);
+        state.commit_open(g2);
+        assert_eq!(state.phase, WindowPhase::Open { generation: g2 });
+
+        // Now verify a 4th toggle arriving while Reopening cancels it to CLOSED.
+        let ToggleStep::Destroy { generation } = state.plan_toggle(true) else {
+            panic!("destroy g2");
+        };
+        assert_eq!(generation, g2);
+        state.commit_destroy(g2);
+        assert_eq!(state.plan_toggle(true), ToggleStep::Deferred); // desired_open = true
+        let ticket2 = state.on_destroyed(g2).unwrap();
+        assert_eq!(state.plan_toggle(false), ToggleStep::Deferred); // desired_open = false
+        assert_eq!(state.begin_reopen(ticket2), None);
+        assert_eq!(state.phase, WindowPhase::Closed);
+
+        // Mode switch cancels pending reopen or desired_open while destroying.
+        let ToggleStep::Open { generation: g3 } = state.plan_toggle(false) else {
+            panic!("open g3");
+        };
+        state.commit_open(g3);
+        assert!(state.close_for_switch(true));
+        assert_eq!(state.plan_toggle(true), ToggleStep::Deferred); // wants open
+        assert!(!state.close_for_switch(true)); // switch clears desired_open
+        assert_eq!(state.on_destroyed(g3), None);
+        assert_eq!(state.phase, WindowPhase::Closed);
+    }
+
+    /// INV-A2 (DesktopLyrics.tla `DesktopLyrics_StaleLines.cfg` 4-state trace):
+    /// Late `lyrics_lines` from a dying outgoing player window after `forget()`
+    /// or after switching to a newer playing window cannot repopulate `Lyrics.lines`
+    /// or emit events to the lyrics window.
+    #[test]
+    fn inv_a2_stale_window_cannot_repopulate_after_forget_or_activate() {
+        let app = mock_builder()
+            .manage(Lyrics::default())
+            .build(mock_context(noop_assets()))
+            .unwrap();
+        let win0 = WebviewWindowBuilder::new(
+            app.handle(),
+            "main-0",
+            WebviewUrl::External("http://127.0.0.1:4321/".parse().unwrap()),
+        )
+        .build()
+        .unwrap();
+        let win1 = WebviewWindowBuilder::new(
+            app.handle(),
+            "main-1",
+            WebviewUrl::External("http://127.0.0.1:4322/".parse().unwrap()),
+        )
+        .build()
+        .unwrap();
+        let lyrics_win =
+            WebviewWindowBuilder::new(app.handle(), LABEL, WebviewUrl::App(PAGE.into()))
+                .build()
+                .unwrap();
+
+        let emitted = Arc::new(Mutex::new(Vec::<LyricsLines>::new()));
+        let emitted_ref = Arc::clone(&emitted);
+        lyrics_win.listen("lyrics-lines", move |event| {
+            let parsed: LyricsLines = serde_json::from_str(event.payload()).unwrap();
+            emitted_ref.lock().unwrap().push(parsed);
+        });
+
+        let line = |text: &str| LyricsLines {
+            current: Some(text.to_owned()),
+            spoken: true,
+            next: None,
+            title: Some("Track".to_owned()),
+            playing: true,
+        };
+
+        // No active window yet: updates are rejected.
+        lyrics_lines(app.handle().clone(), win0.clone(), line("before-activate"));
+        assert_eq!(lyrics_now(app.handle().clone()), None);
+        assert!(emitted.lock().unwrap().is_empty());
+
+        // Active main-0 can publish.
+        activate(app.handle(), "main-0");
+        lyrics_lines(app.handle().clone(), win0.clone(), line("from-0"));
+        assert_eq!(lyrics_now(app.handle().clone()), Some(line("from-0")));
+        assert_eq!(emitted.lock().unwrap().as_slice(), &[line("from-0")]);
+
+        // Switch to picker calls forget(): dying main-0 cannot repopulate.
+        forget(app.handle());
+        assert_eq!(lyrics_now(app.handle().clone()), None);
+        lyrics_lines(
+            app.handle().clone(),
+            win0.clone(),
+            line("stale-after-forget"),
+        );
+        assert_eq!(lyrics_now(app.handle().clone()), None);
+        assert_eq!(emitted.lock().unwrap().len(), 1);
+
+        // Activate new playing window main-1: dying main-0 stays rejected, main-1 succeeds.
+        activate(app.handle(), "main-1");
+        lyrics_lines(app.handle().clone(), win0.clone(), line("stale-from-0"));
+        assert_eq!(lyrics_now(app.handle().clone()), None);
+        assert_eq!(emitted.lock().unwrap().len(), 1);
+
+        lyrics_lines(app.handle().clone(), win1.clone(), line("from-1"));
+        assert_eq!(lyrics_now(app.handle().clone()), Some(line("from-1")));
+        assert_eq!(
+            emitted.lock().unwrap().as_slice(),
+            &[line("from-0"), line("from-1")]
+        );
+    }
+
+    /// INV-A3 (DesktopLyrics.tla `DesktopLyrics_DisplayOrder.cfg` 6-state trace):
+    /// Concurrent `lyrics_lines` updates serialize store + emit so the final
+    /// event delivered to the lyrics window ALWAYS matches `lyrics_now()`, and a
+    /// listener querying `lyrics_now()` during emit never deadlocks.
+    #[test]
+    fn inv_a3_concurrent_lyrics_lines_converge_display_to_stored_without_deadlock() {
+        let app = mock_builder()
+            .manage(Lyrics::default())
+            .build(mock_context(noop_assets()))
+            .unwrap();
+        let player = WebviewWindowBuilder::new(
+            app.handle(),
+            "main-0",
+            WebviewUrl::External("http://127.0.0.1:4321/".parse().unwrap()),
+        )
+        .build()
+        .unwrap();
+        let lyrics_win =
+            WebviewWindowBuilder::new(app.handle(), LABEL, WebviewUrl::App(PAGE.into()))
+                .build()
+                .unwrap();
+        activate(app.handle(), "main-0");
+
+        let delivered = Arc::new(Mutex::new(Vec::<(LyricsLines, Option<LyricsLines>)>::new()));
+        let delivered_ref = Arc::clone(&delivered);
+        let listener_app = app.handle().clone();
+        lyrics_win.listen("lyrics-lines", move |event| {
+            // Yield during emit to widen any store-vs-emit race window.
+            std::thread::yield_now();
+            let payload: LyricsLines = serde_json::from_str(event.payload()).unwrap();
+            // Also proves calling `lyrics_now` during emit does not deadlock.
+            let stored = lyrics_now(listener_app.clone());
+            delivered_ref.lock().unwrap().push((payload, stored));
+        });
+
+        const THREADS: usize = 4;
+        const UPDATES_PER_THREAD: usize = 25;
+        let start = Arc::new(Barrier::new(THREADS));
+        let mut handles = Vec::with_capacity(THREADS);
+        for tid in 0..THREADS {
+            let handle = app.handle().clone();
+            let win = player.clone();
+            let start = Arc::clone(&start);
+            handles.push(std::thread::spawn(move || {
+                start.wait();
+                for seq in 0..UPDATES_PER_THREAD {
+                    let lines = LyricsLines {
+                        current: Some(format!("t{tid}-s{seq}")),
+                        spoken: seq % 2 == 0,
+                        next: Some(format!("next-{seq}")),
+                        title: Some("Track".to_owned()),
+                        playing: true,
+                    };
+                    lyrics_lines(handle.clone(), win.clone(), lines);
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        let events = delivered.lock().unwrap();
+        assert_eq!(events.len(), THREADS * UPDATES_PER_THREAD);
+        for (emitted, observed_stored) in events.iter() {
+            assert_eq!(
+                observed_stored.as_ref(),
+                Some(emitted),
+                "emitted event diverged from stored Lyrics.lines"
+            );
+        }
+        assert_eq!(
+            events.last().map(|(emitted, _)| emitted.clone()),
+            lyrics_now(app.handle().clone()),
+            "final displayed lyrics must match final stored Lyrics.lines"
+        );
+    }
+
+    proptest! {
+        #![proptest_config(prop_config(64))]
+
+        /// INV-A1: Across arbitrary interleaved toggles, async `WindowEvent::Destroyed`
+        /// completions, off-loop reopen tasks, external closes, mode switches, and stale
+        /// events, the lyrics window state machine NEVER double-opens, NEVER destroys a
+        /// closed window, and ALWAYS converges to exact odd/even parity once quiescent.
+        #[test]
+        fn inv_a1_toggle_state_machine_preserves_parity_across_arbitrary_async_interleavings(
+            events in prop::collection::vec(toggle_event_strategy(), 1..=64),
+        ) {
+            let mut state = ToggleState::default();
+            let mut window_exists = false;
+            let mut live_gen: Option<u64> = None;
+            let mut pending_destroy: Option<u64> = None;
+            let mut pending_reopens: Vec<u64> = Vec::new();
+            let mut toggles_since_closed: usize = 0;
+
+            let drain = |state: &mut ToggleState,
+                         window_exists: &mut bool,
+                         live_gen: &mut Option<u64>,
+                         pending_destroy: &mut Option<u64>,
+                         pending_reopens: &mut Vec<u64>| {
+                if let Some(generation) = pending_destroy.take() {
+                    *window_exists = false;
+                    if *live_gen == Some(generation) {
+                        *live_gen = None;
+                    }
+                    if let Some(ticket) = state.on_destroyed(generation) {
+                        pending_reopens.push(ticket);
+                    }
+                }
+                while !pending_reopens.is_empty() {
+                    let ticket = pending_reopens.remove(0);
+                    if let Some(generation) = state.begin_reopen(ticket) {
+                        assert!(!*window_exists, "reopen attempted while window still exists");
+                        *window_exists = true;
+                        *live_gen = Some(generation);
+                        state.commit_open(generation);
+                    }
+                }
+            };
+
+            for ev in events {
+                match ev {
+                    ToggleEvent::Toggle => {
+                        toggles_since_closed += 1;
+                        match state.plan_toggle(window_exists) {
+                            ToggleStep::Open { generation } => {
+                                prop_assert!(!window_exists, "duplicate window open");
+                                window_exists = true;
+                                live_gen = Some(generation);
+                                state.commit_open(generation);
+                            }
+                            ToggleStep::Destroy { generation } => {
+                                prop_assert!(window_exists, "destroy with no window");
+                                prop_assert_eq!(pending_destroy, None, "duplicate destroy sent");
+                                pending_destroy = Some(generation);
+                                state.commit_destroy(generation);
+                            }
+                            ToggleStep::Deferred => {}
+                        }
+                    }
+                    ToggleEvent::FinishDestroy => {
+                        if let Some(generation) = pending_destroy.take() {
+                            window_exists = false;
+                            if live_gen == Some(generation) {
+                                live_gen = None;
+                            }
+                            if let Some(ticket) = state.on_destroyed(generation) {
+                                pending_reopens.push(ticket);
+                            }
+                        }
+                    }
+                    ToggleEvent::FinishReopen => {
+                        if !pending_reopens.is_empty() {
+                            let ticket = pending_reopens.remove(0);
+                            if let Some(generation) = state.begin_reopen(ticket) {
+                                prop_assert!(!window_exists, "reopen while window exists");
+                                window_exists = true;
+                                live_gen = Some(generation);
+                                state.commit_open(generation);
+                            }
+                        }
+                    }
+                    ToggleEvent::ExternalClose => {
+                        if let Some(generation) = live_gen
+                            && pending_destroy != Some(generation)
+                        {
+                            live_gen = None;
+                            window_exists = false;
+                            let ticket = state.on_destroyed(generation);
+                            prop_assert_eq!(ticket, None);
+                            toggles_since_closed = 0;
+                        }
+                    }
+                    ToggleEvent::ModeSwitchClose => {
+                        if state.close_for_switch(window_exists) {
+                            prop_assert!(window_exists);
+                            prop_assert_eq!(pending_destroy, None);
+                            pending_destroy = live_gen;
+                        }
+                        toggles_since_closed = 0;
+                    }
+                    ToggleEvent::StaleDestroyed(stale_gen) => {
+                        if Some(stale_gen) != live_gen && pending_destroy != Some(stale_gen) {
+                            prop_assert_eq!(state.on_destroyed(stale_gen), None);
+                        }
+                    }
+                    ToggleEvent::StaleReopen(stale_ticket) => {
+                        if !pending_reopens.contains(&stale_ticket) {
+                            prop_assert_eq!(state.begin_reopen(stale_ticket), None);
+                        }
+                    }
+                }
+            }
+
+            // Drain all pending async destroy/reopen tasks to quiescence and
+            // assert exact InvToggleParity.
+            drain(
+                &mut state,
+                &mut window_exists,
+                &mut live_gen,
+                &mut pending_destroy,
+                &mut pending_reopens,
+            );
+            let expected_open = (toggles_since_closed % 2) == 1;
+            prop_assert_eq!(window_exists, expected_open);
+            prop_assert_eq!(matches!(state.phase, WindowPhase::Open { .. }), expected_open);
+            prop_assert_eq!(matches!(state.phase, WindowPhase::Closed), !expected_open);
+        }
+    }
+
     proptest! {
         #![proptest_config(prop_config(32))]
 
-        /// Commit 48ed3557: Arbitrary sequences of `lyrics_lines` updates and `forget`
-        /// transitions always keep `lyrics_now` synchronized with the latest playing
-        /// state and strictly clear it to `None` whenever the playing page is forgotten.
+        /// Commit 48ed3557 + INV-A2 + INV-A3: Arbitrary sequences of `activate`,
+        /// `lyrics_lines` (from active or stale windows), and `forget` keep
+        /// `lyrics_now` and emitted events synchronized with the sole active window
+        /// and strictly reject stale or forgotten windows.
         #[test]
         fn lyrics_lines_and_forget_track_exact_state_across_arbitrary_sequences(
             ops in prop::collection::vec(
                 prop_oneof![
-                    lines_strategy().prop_map(LinesOp::Set),
+                    (0usize..3usize, lines_strategy())
+                        .prop_map(|(window, lines)| LinesOp::Set { window, lines }),
+                    (0usize..3usize).prop_map(LinesOp::Activate),
                     Just(LinesOp::Forget),
                 ],
-                1..=16,
+                1..=24,
             ),
         ) {
             let app = mock_builder()
                 .manage(Lyrics::default())
                 .build(mock_context(noop_assets()))
                 .unwrap();
+            let windows: Vec<_> = (0..3)
+                .map(|idx| {
+                    WebviewWindowBuilder::new(
+                        app.handle(),
+                        format!("main-{idx}"),
+                        WebviewUrl::External(format!("http://127.0.0.1:{}/", 4321 + idx).parse().unwrap()),
+                    )
+                    .build()
+                    .unwrap()
+                })
+                .collect();
+            let lyrics_win =
+                WebviewWindowBuilder::new(app.handle(), LABEL, WebviewUrl::App(PAGE.into()))
+                    .build()
+                    .unwrap();
+            let emitted = Arc::new(Mutex::new(Vec::<LyricsLines>::new()));
+            let emitted_ref = Arc::clone(&emitted);
+            lyrics_win.listen("lyrics-lines", move |event| {
+                let parsed: LyricsLines = serde_json::from_str(event.payload()).unwrap();
+                emitted_ref.lock().unwrap().push(parsed);
+            });
+
             prop_assert_eq!(lyrics_now(app.handle().clone()), None);
+            let mut active: Option<usize> = Some(0);
+            activate(app.handle(), "main-0");
+            let mut expected: Option<LyricsLines> = None;
+            let mut expected_emitted: Vec<LyricsLines> = Vec::new();
+
             for op in ops {
-                let expected = match op {
-                    LinesOp::Set(lines) => {
-                        lyrics_lines(app.handle().clone(), lines.clone());
-                        Some(lines)
+                match op {
+                    LinesOp::Set { window, lines } => {
+                        lyrics_lines(app.handle().clone(), windows[window].clone(), lines.clone());
+                        if active == Some(window) {
+                            expected = Some(lines.clone());
+                            expected_emitted.push(lines);
+                        }
+                    }
+                    LinesOp::Activate(window) => {
+                        activate(app.handle(), &format!("main-{window}"));
+                        active = Some(window);
+                        expected = None;
                     }
                     LinesOp::Forget => {
                         forget(app.handle());
-                        None
+                        active = None;
+                        expected = None;
                     }
-                };
-                prop_assert_eq!(lyrics_now(app.handle().clone()), expected);
+                }
+                prop_assert_eq!(lyrics_now(app.handle().clone()), expected.clone());
+                let got_emitted = emitted.lock().unwrap().clone();
+                prop_assert_eq!(got_emitted.as_slice(), expected_emitted.as_slice());
             }
         }
     }
