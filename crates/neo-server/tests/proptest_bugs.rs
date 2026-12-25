@@ -192,36 +192,26 @@ fn workspace_manifests_and_lockfiles_satisfy_historical_build_and_security_invar
         "neo-server jemalloc feature must enable dep:tikv-jemallocator"
     );
 
-    // 3. Commit 85ea8445: Root and desktop workspaces must pin the exact same sqlx git+rev,
-    //    and every libsqlite3-sys in both lockfiles must be >= 0.39.1 (RUSTSEC-2026-0459).
-    let desktop_toml: toml::Value = toml::from_str(
-        &fs::read_to_string(repo_root.join("desktop/src-tauri/Cargo.toml")).unwrap(),
-    )
-    .unwrap();
-    let root_sqlx = &root_toml["workspace"]["dependencies"]["sqlx"];
-    let desktop_sqlx = &desktop_toml["dev-dependencies"]["sqlx"];
-    assert_eq!(root_sqlx.get("git"), desktop_sqlx.get("git"));
-    assert_eq!(root_sqlx.get("rev"), desktop_sqlx.get("rev"));
-
-    for lock_rel in ["Cargo.lock", "desktop/src-tauri/Cargo.lock"] {
-        let lock: toml::Value =
-            toml::from_str(&fs::read_to_string(repo_root.join(lock_rel)).unwrap()).unwrap();
-        let pkgs = lock["package"].as_array().unwrap();
-        let sqlite_pkgs: Vec<&str> = pkgs
-            .iter()
-            .filter(|p| p["name"].as_str() == Some("libsqlite3-sys"))
-            .map(|p| p["version"].as_str().unwrap())
-            .collect();
+    // 3. Commit 85ea8445: Every libsqlite3-sys in the root lockfile must be >= 0.39.1
+    //    (RUSTSEC-2026-0459). Desktop sqlx pin parity and lockfile checks live in
+    //    desktop/src-tauri so flake.nix's rustSrc stays isolated from desktop/.
+    let lock: toml::Value =
+        toml::from_str(&fs::read_to_string(repo_root.join("Cargo.lock")).unwrap()).unwrap();
+    let pkgs = lock["package"].as_array().unwrap();
+    let sqlite_pkgs: Vec<&str> = pkgs
+        .iter()
+        .filter(|p| p["name"].as_str() == Some("libsqlite3-sys"))
+        .map(|p| p["version"].as_str().unwrap())
+        .collect();
+    assert!(
+        !sqlite_pkgs.is_empty(),
+        "expected libsqlite3-sys in Cargo.lock"
+    );
+    for ver in sqlite_pkgs {
         assert!(
-            !sqlite_pkgs.is_empty(),
-            "expected libsqlite3-sys in {lock_rel}"
+            parse_semver3(ver) >= (0, 39, 1),
+            "Cargo.lock has vulnerable libsqlite3-sys {ver} (< 0.39.1)"
         );
-        for ver in sqlite_pkgs {
-            assert!(
-                parse_semver3(ver) >= (0, 39, 1),
-                "{lock_rel} has vulnerable libsqlite3-sys {ver} (< 0.39.1)"
-            );
-        }
     }
 }
 

@@ -1668,4 +1668,78 @@ mod tests {
         assert!(Stay::Bundled.allows(&url("http://tauri.localhost/desktop")));
         assert!(!Stay::Bundled.allows(&url("http://127.0.0.1:4321/")));
     }
+
+    /// Commit 85ea8445: Desktop and root workspaces must pin the exact same sqlx
+    /// git+rev, and desktop's Cargo.lock must keep libsqlite3-sys >= 0.39.1
+    /// (RUSTSEC-2026-0459). Kept in desktop/src-tauri so server-only Nix builds
+    /// (`rustSrc`) stay isolated from desktop/.
+    #[test]
+    fn desktop_manifest_and_lockfile_match_root_sqlx_pin_and_sqlite_floor() {
+        fn extract_quoted_field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+            let needle = format!("{key} = \"");
+            let rest = line.split_once(&needle)?.1;
+            rest.split_once('"').map(|(val, _)| val)
+        }
+
+        fn sqlx_git_rev(manifest: &str, section: &str) -> (String, String) {
+            let mut in_section = false;
+            for line in manifest.lines().map(str::trim) {
+                if line.starts_with('[') {
+                    in_section = line == section;
+                    continue;
+                }
+                if in_section && line.starts_with("sqlx") && line.contains('=') {
+                    let git = extract_quoted_field(line, "git")
+                        .expect("sqlx dependency must specify git");
+                    let rev = extract_quoted_field(line, "rev")
+                        .expect("sqlx dependency must specify rev");
+                    return (git.to_owned(), rev.to_owned());
+                }
+            }
+            panic!("missing sqlx dependency in {section}");
+        }
+
+        fn parse_semver3(v: &str) -> (u64, u64, u64) {
+            let mut parts = v.split(['.', '-', '+']);
+            let major = parts.next().unwrap().parse().unwrap();
+            let minor = parts.next().unwrap().parse().unwrap();
+            let patch = parts.next().unwrap().parse().unwrap();
+            (major, minor, patch)
+        }
+
+        let desktop_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let repo_root = desktop_dir.parent().unwrap().parent().unwrap();
+
+        let root_manifest = std::fs::read_to_string(repo_root.join("Cargo.toml")).unwrap();
+        let desktop_manifest = std::fs::read_to_string(desktop_dir.join("Cargo.toml")).unwrap();
+        assert_eq!(
+            sqlx_git_rev(&root_manifest, "[workspace.dependencies]"),
+            sqlx_git_rev(&desktop_manifest, "[dev-dependencies]")
+        );
+
+        let lock = std::fs::read_to_string(desktop_dir.join("Cargo.lock")).unwrap();
+        let mut sqlite_versions = Vec::new();
+        for block in lock.split("[[package]]").skip(1) {
+            let is_sqlite = block
+                .lines()
+                .any(|l| l.trim() == r#"name = "libsqlite3-sys""#);
+            if is_sqlite {
+                let ver = block
+                    .lines()
+                    .find_map(|l| extract_quoted_field(l.trim(), "version"))
+                    .expect("libsqlite3-sys package entry must have version");
+                sqlite_versions.push(ver.to_owned());
+            }
+        }
+        assert!(
+            !sqlite_versions.is_empty(),
+            "expected libsqlite3-sys in desktop/src-tauri/Cargo.lock"
+        );
+        for ver in sqlite_versions {
+            assert!(
+                parse_semver3(&ver) >= (0, 39, 1),
+                "desktop/src-tauri/Cargo.lock has vulnerable libsqlite3-sys {ver} (< 0.39.1)"
+            );
+        }
+    }
 }
