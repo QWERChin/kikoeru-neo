@@ -303,6 +303,10 @@ interface CurrentLoad {
 	 * probe can both find the same failure, and one failure gets one reload.
 	 */
 	recovering: boolean;
+	/** Source generation that already has an active wait-for-reachable loop. */
+	waitingGeneration: number | null;
+	/** True once this track load has entered a terminal error state. */
+	failed: boolean;
 }
 
 /**
@@ -361,6 +365,8 @@ export class TrackLoader {
 			hlsSet: null,
 			sourceGeneration: 0,
 			recovering: false,
+			waitingGeneration: null,
+			failed: false,
 			tokenRefreshes: 0,
 			reprepares: 0,
 			fallbackTried: false,
@@ -389,7 +395,7 @@ export class TrackLoader {
 
 	async handleMediaError(positionMs: number): Promise<void> {
 		const current = this.#current;
-		if (!current?.source || !current.loadedUrl) return;
+		if (!current?.source || !current.loadedUrl || current.failed) return;
 		const failure = await this.#probe(current);
 		if (failure) await this.#recover(current, failure, positionMs);
 	}
@@ -404,9 +410,10 @@ export class TrackLoader {
 	 */
 	async handleStall(positionMs: number, beforeRecover: () => void = () => {}): Promise<void> {
 		const current = this.#current;
-		if (!current?.source || !current.loadedUrl) return;
+		if (!current?.source || !current.loadedUrl || current.failed) return;
 		const failure = await this.#probe(current);
 		if (!failure || failure === 'media' || failure === 'unreachable') return;
+		if (current !== this.#current || current.recovering || current.failed) return;
 		beforeRecover();
 		await this.#recover(current, failure, positionMs);
 	}
@@ -456,7 +463,7 @@ export class TrackLoader {
 		// Another probe's reload of this source is out. It is dropped before
 		// its action is chosen, because that reload may have spent the last
 		// retry and this probe would then report a failure that is not one.
-		if (!source || current.recovering) return;
+		if (!source || current.recovering || current.failed) return;
 		const recovery = nextRecovery(failure, current);
 		switch (recovery.action) {
 			case 'refresh-token':
@@ -469,7 +476,7 @@ export class TrackLoader {
 						this.#deps.onState({ state: 'ready' });
 						this.#setSource(current, withMediaToken(source.url, fresh), positionMs);
 					} catch (error) {
-						if (current === this.#current) this.#fail(error);
+						if (current === this.#current) this.#fail(current, error);
 					}
 				});
 			case 'reprepare':
@@ -486,6 +493,7 @@ export class TrackLoader {
 				// Not a reload yet: a stall probe may recover the source meanwhile.
 				return this.#reloadWhenReachable(current, positionMs);
 			case 'fail':
+				current.failed = true;
 				this.#deps.onState({ state: 'error', message: '这条轨道无法播放' });
 		}
 	}
@@ -504,6 +512,8 @@ export class TrackLoader {
 		current.loadedUrl = url;
 		current.hlsSet = null;
 		const generation = ++current.sourceGeneration;
+		// End any wait loop belonging to the superseded source generation.
+		this.#wake?.abort();
 		if (isHlsType(current.source?.mimeType ?? '')) {
 			// Remembers which set this playlist points to, for #probe.
 			void this.#deps.probePlaylist(url).then(({ status, set }) => {
@@ -514,7 +524,8 @@ export class TrackLoader {
 		this.#deps.setSource(url, current.source?.mimeType ?? '', positionMs);
 	}
 
-	#fail(error: unknown): void {
+	#fail(current: CurrentLoad, error: unknown): void {
+		current.failed = true;
 		this.#deps.onState({ state: 'error', message: errorMessage(error) });
 	}
 
@@ -525,11 +536,15 @@ export class TrackLoader {
 	 * rest to 重试. A phone that dropped its connection keeps the queue
 	 * going on its own once it is back, even while the screen is off.
 	 */
-	async #waitToRetry(current: CurrentLoad, error: unknown): Promise<boolean> {
+	async #waitToRetry(
+		current: CurrentLoad,
+		error: unknown,
+		generation = current.sourceGeneration
+	): Promise<boolean> {
 		const now = this.#deps.now();
 		current.unreachableSince ??= now;
 		if (now - current.unreachableSince >= RETRY_LIMIT_MS) {
-			this.#fail(error);
+			this.#fail(current, error);
 			return false;
 		}
 		this.#deps.onState({ state: 'error', message: UNREACHABLE_MESSAGE, retrying: true });
@@ -544,8 +559,15 @@ export class TrackLoader {
 			either.dispose();
 			if (this.#wake === wake) this.#wake = null;
 		}
+		if (
+			current !== this.#current ||
+			current.controller.signal.aborted ||
+			current.sourceGeneration !== generation
+		) {
+			return false;
+		}
 		current.waits += 1;
-		return current === this.#current && !current.controller.signal.aborted;
+		return true;
 	}
 
 	#reachable(current: CurrentLoad): void {
@@ -559,23 +581,34 @@ export class TrackLoader {
 	 * goes through the usual recovery.
 	 */
 	async #reloadWhenReachable(current: CurrentLoad, positionMs: number): Promise<void> {
-		const unreachable = new ApiError(0, CLIENT_ERROR_CODES.network, '无法连接到服务器');
 		// A stall probe can recover the same source while this waits. Its
 		// source wins, and this reload at an older position is dropped.
 		const generation = current.sourceGeneration;
-		for (;;) {
-			if (!(await this.#waitToRetry(current, unreachable))) return;
-			if (current.sourceGeneration !== generation) return;
-			const result = await this.#check(current);
-			if (!result) return;
-			if (result.failure === 'unreachable') continue;
-			this.#reachable(current);
-			if (!result.fine) return this.#recover(current, result.failure, positionMs);
-			// A stall probe's reload is under way and will set the source.
-			if (current.recovering) return;
-			this.#deps.onState({ state: 'ready' });
-			this.#setSource(current, current.loadedUrl!, positionMs);
-			return;
+		// Keep a single wait loop per source generation so duplicate errors do
+		// not clobber #wake or run parallel backoff timers.
+		if (current.waitingGeneration === generation) return;
+		current.waitingGeneration = generation;
+		const unreachable = new ApiError(0, CLIENT_ERROR_CODES.network, '无法连接到服务器');
+		try {
+			for (;;) {
+				if (!(await this.#waitToRetry(current, unreachable, generation))) return;
+				if (current.sourceGeneration !== generation || current.failed) return;
+				const result = await this.#check(current);
+				if (!result) return;
+				if (result.failure === 'unreachable') continue;
+				this.#reachable(current);
+				if (!result.fine) {
+					if (current.waitingGeneration === generation) current.waitingGeneration = null;
+					return await this.#recover(current, result.failure, positionMs);
+				}
+				// A stall probe's reload is under way and will set the source.
+				if (current.recovering) return;
+				this.#deps.onState({ state: 'ready' });
+				this.#setSource(current, current.loadedUrl!, positionMs);
+				return;
+			}
+		} finally {
+			if (current.waitingGeneration === generation) current.waitingGeneration = null;
 		}
 	}
 
@@ -586,7 +619,7 @@ export class TrackLoader {
 				return await this.#prepareOnce(current, positionMs, forceFallback);
 			} catch (error) {
 				if (signal.aborted || isAbortError(error)) return;
-				if (!isUnreachable(error)) return this.#fail(error);
+				if (!isUnreachable(error)) return this.#fail(current, error);
 				if (!(await this.#waitToRetry(current, error))) return;
 			}
 		}

@@ -39,6 +39,7 @@ export function barCount(width: number): number {
  */
 export function foldPeaks(peaks: Float32Array, count: number): Float32Array {
 	const bars = new Float32Array(Math.max(0, count));
+	if (peaks.length === 0) return bars;
 	for (let i = 0; i < bars.length; i++) {
 		const start = Math.floor((i * peaks.length) / bars.length);
 		const end = Math.max(start + 1, Math.floor(((i + 1) * peaks.length) / bars.length));

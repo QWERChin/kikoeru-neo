@@ -27,7 +27,8 @@ function writeStorage(key: string, value: string | null): boolean {
 
 function writeCoverCookie(token: string | null): void {
 	if (typeof document === 'undefined') return;
-	for (const write of coverCookieWrites(token, location.protocol === 'https:')) {
+	const secure = typeof location !== 'undefined' && location.protocol === 'https:';
+	for (const write of coverCookieWrites(token, secure)) {
 		document.cookie = write;
 	}
 }
@@ -64,6 +65,8 @@ class Session {
 	signIn(token: string, user: User): void {
 		this.token = token;
 		this.user = user;
+		// Drop any previous account's media token before the new one is fetched.
+		this.setMediaToken(null);
 		this.account++;
 		const previousToken = readStorage(TOKEN_KEY);
 		this.tokenBeforeFailedWrite = writeStorage(TOKEN_KEY, token) ? null : previousToken;
