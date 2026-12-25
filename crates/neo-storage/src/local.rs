@@ -294,16 +294,70 @@ impl LocalStorage {
     }
 
     fn walk_partial_blocking(&self, dir: &RawPath) -> Result<crate::PartialWalk, StorageError> {
-        // Walk the whole directory tree inside one blocking call using one root
-        // fd and relative `openat(..., O_NOFOLLOW)` handles per child directory.
-        // This preserves exact symlink/containment/error semantics while
-        // eliminating per-subdirectory `spawn_blocking` + `open_root` overhead.
+        // Walk the whole directory tree inside one blocking call using
+        // relative `openat(..., O_NOFOLLOW)` handles along the active DFS
+        // path. Only ancestor frames stay on the stack, holding at most
+        // O(depth) file descriptors even on wide directories.
         let root = self.open_root()?;
         let root_dir = self.open_beneath(&root, dir, OFlags::DIRECTORY | OFlags::RDONLY)?;
+        drop(root);
         let mut walk = crate::PartialWalk::default();
-        let mut stack: Vec<(RawPath, OwnedFd)> = vec![(RawPath::root(), root_dir)];
-        while let Some((rel, fd)) = stack.pop() {
-            let full = dir.join_path(&rel);
+        let mut stack: Vec<WalkFrame> = Vec::new();
+        if let Some(frame) = self.read_walk_frame(dir, RawPath::root(), root_dir, &mut walk)? {
+            stack.push(frame);
+        }
+        while let Some(frame) = stack.last_mut() {
+            let Some(child_name) = frame.subdirs.pop() else {
+                stack.pop();
+                continue;
+            };
+            let child_rel = frame
+                .rel
+                .join(&child_name)
+                .expect("child directory name was validated when listed");
+            let open_result = rfs::openat(
+                &frame.fd,
+                OsStr::from_bytes(&child_name),
+                OFlags::DIRECTORY | OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            );
+            // Drop the parent descriptor as soon as its last child is opened.
+            if frame.subdirs.is_empty() {
+                stack.pop();
+            }
+            let child_fd = match open_result {
+                Ok(fd) => fd,
+                Err(e) => {
+                    let child_full = dir.join_path(&child_rel);
+                    let err = match self.errno(&child_full, e) {
+                        StorageError::NotFound => StorageError::Unavailable(format!(
+                            "{} changed during the walk",
+                            child_full.to_string_lossy()
+                        )),
+                        other => other,
+                    };
+                    walk.failed.push((child_rel, err));
+                    continue;
+                }
+            };
+            if let Some(child_frame) = self.read_walk_frame(dir, child_rel, child_fd, &mut walk)? {
+                stack.push(child_frame);
+            }
+        }
+        Ok(walk)
+    }
+
+    fn read_walk_frame(
+        &self,
+        dir: &RawPath,
+        rel: RawPath,
+        fd: OwnedFd,
+        walk: &mut crate::PartialWalk,
+    ) -> Result<Option<WalkFrame>, StorageError> {
+        let full = dir.join_path(&rel);
+        let mut entries = Vec::new();
+        let mut read_err = None;
+        {
             let mut reader = match Dir::read_from(&fd) {
                 Ok(r) => r,
                 Err(e) => {
@@ -312,11 +366,9 @@ impl LocalStorage {
                         return Err(err);
                     }
                     walk.failed.push((rel, err));
-                    continue;
+                    return Ok(None);
                 }
             };
-            let mut entries = Vec::new();
-            let mut read_err = None;
             while let Some(item) = reader.read() {
                 let item = match item {
                     Ok(item) => item,
@@ -342,48 +394,33 @@ impl LocalStorage {
                 };
                 entries.push(entry(name.to_vec(), &stat));
             }
-            if let Some(err) = read_err {
-                if rel.is_root() {
-                    return Err(err);
-                }
-                walk.failed.push((rel, err));
-                continue;
-            }
-            if full.is_root() && entries.is_empty() {
-                return Err(self.empty_root());
-            }
-            entries.sort_by(|a, b| a.name.cmp(&b.name));
-            let mut subdirs = Vec::new();
-            for item in entries {
-                let path = rel
-                    .join(&item.name)
-                    .map_err(|e| StorageError::Upstream(format!("bad name in listing: {e}")))?;
-                if item.kind == EntryKind::Dir {
-                    match rfs::openat(
-                        &fd,
-                        OsStr::from_bytes(&item.name),
-                        OFlags::DIRECTORY | OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                        Mode::empty(),
-                    ) {
-                        Ok(child_fd) => subdirs.push((path.clone(), child_fd)),
-                        Err(e) => {
-                            let child_full = dir.join_path(&path);
-                            let err = match self.errno(&child_full, e) {
-                                StorageError::NotFound => StorageError::Unavailable(format!(
-                                    "{} changed during the walk",
-                                    child_full.to_string_lossy()
-                                )),
-                                other => other,
-                            };
-                            walk.failed.push((path.clone(), err));
-                        }
-                    }
-                }
-                walk.entries.push(crate::WalkEntry { path, entry: item });
-            }
-            stack.extend(subdirs.into_iter().rev());
         }
-        Ok(walk)
+        if let Some(err) = read_err {
+            if rel.is_root() {
+                return Err(err);
+            }
+            walk.failed.push((rel, err));
+            return Ok(None);
+        }
+        if full.is_root() && entries.is_empty() {
+            return Err(self.empty_root());
+        }
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        let mut subdirs = Vec::new();
+        for item in entries {
+            let path = rel
+                .join(&item.name)
+                .map_err(|e| StorageError::Upstream(format!("bad name in listing: {e}")))?;
+            if item.kind == EntryKind::Dir {
+                subdirs.push(item.name.clone());
+            }
+            walk.entries.push(crate::WalkEntry { path, entry: item });
+        }
+        if subdirs.is_empty() {
+            return Ok(None);
+        }
+        subdirs.reverse();
+        Ok(Some(WalkFrame { rel, fd, subdirs }))
     }
 
     async fn blocking<T: Send + 'static>(
@@ -395,6 +432,12 @@ impl LocalStorage {
             .await
             .map_err(|e| StorageError::Unavailable(format!("blocking task failed: {e}")))?
     }
+}
+
+struct WalkFrame {
+    rel: RawPath,
+    fd: OwnedFd,
+    subdirs: Vec<Vec<u8>>,
 }
 
 #[async_trait::async_trait]
@@ -599,5 +642,36 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    #[test]
+    fn walk_partial_handles_wide_directory_trees_with_bounded_fds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        let work = root.join("w");
+        std::fs::create_dir_all(&work).unwrap();
+        // Exceeds the standard 1024 RLIMIT_NOFILE soft limit so an O(width)
+        // fd implementation would fail with EMFILE.
+        const SUBDIRS: usize = 1200;
+        for i in 0..SUBDIRS {
+            let sub = work.join(format!("d{i:04}"));
+            std::fs::create_dir(&sub).unwrap();
+            std::fs::write(sub.join("a.mp3"), b"x").unwrap();
+        }
+        let storage = LocalStorage::new(&root);
+        let walk = storage
+            .walk_partial_blocking(&RawPath::new("w").unwrap())
+            .unwrap();
+        assert!(walk.failed.is_empty(), "{:?}", walk.failed);
+        assert_eq!(walk.entries.len(), SUBDIRS * 2);
+        // Top-level directories come first in sorted order, followed by each
+        // directory's child file in DFS order.
+        assert_eq!(walk.entries[0].path.as_bytes(), b"d0000");
+        assert_eq!(walk.entries[SUBDIRS - 1].path.as_bytes(), b"d1199");
+        assert_eq!(walk.entries[SUBDIRS].path.as_bytes(), b"d0000/a.mp3");
+        assert_eq!(
+            walk.entries[SUBDIRS * 2 - 1].path.as_bytes(),
+            b"d1199/a.mp3"
+        );
     }
 }

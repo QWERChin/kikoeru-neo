@@ -728,11 +728,7 @@ impl Scheduler {
     pub fn begin_shutdown(&self) {
         self.0.shutdown.cancel();
         let queued = self.0.light.close_and_drain();
-        for item in queued {
-            if !self.stay_queued(item.id) {
-                self.spawn_light_cancel(item.id, item.about, None);
-            }
-        }
+        self.settle_closed_light(queued);
         self.0.tracker.close();
     }
 
@@ -926,10 +922,35 @@ impl Scheduler {
                 this.run_light_worker().await;
             });
         }
-        for item in closed_items {
-            if !self.stay_queued(item.id) {
-                self.spawn_light_cancel(item.id, item.about, None);
+        self.settle_closed_light(closed_items);
+    }
+
+    /// Settles light tasks drained on shutdown (or rejected by a closed
+    /// `LightQueue`). Under one `registry` lock, tasks not cancelled by a
+    /// caller are removed so they stay `queued` in the DB and any later
+    /// `cancel()` falls through to `tasks::cancel_queued`; tasks already
+    /// marked `by_caller` stay registered until their cancel task finishes.
+    fn settle_closed_light(&self, items: Vec<QueuedLight>) {
+        if items.is_empty() {
+            return;
+        }
+        let mut to_cancel = Vec::new();
+        {
+            let mut registry = self.registry();
+            for item in items {
+                let by_caller = registry
+                    .tasks
+                    .get(&item.id)
+                    .is_some_and(|live| live.by_caller);
+                if by_caller {
+                    to_cancel.push(item);
+                } else {
+                    registry.tasks.remove(&item.id);
+                }
             }
+        }
+        for item in to_cancel {
+            self.spawn_light_cancel(item.id, item.about, None);
         }
     }
 
@@ -937,15 +958,22 @@ impl Scheduler {
         let this = self.clone();
         self.spawn_tracked(async move {
             let _hold = hold;
-            let ended = this.end_unstarted(id, &about).await;
-            this.registry().tasks.remove(&id);
-            if ended {
-                this.forget_finished(id).await;
+            {
+                let _live = LiveTaskGuard {
+                    scheduler: this.clone(),
+                    id,
+                };
+                this.end(id, &about, EndState::Cancelled, None, None).await;
             }
+            this.forget_finished(id).await;
         });
     }
 
     async fn run_light_worker(&self) {
+        let mut worker_guard = LightWorkerGuard {
+            scheduler: self.clone(),
+            normal_exit: false,
+        };
         loop {
             let item = {
                 let mut state = self.0.light.state.lock().expect("light queue poisoned");
@@ -953,30 +981,48 @@ impl Scheduler {
                     Some(item) => item,
                     None => {
                         state.workers -= 1;
+                        worker_guard.normal_exit = true;
                         return;
                     }
                 }
             };
             let id = item.id;
-            let cancel = {
+            let action = {
                 let mut registry = self.registry();
                 match registry.tasks.get_mut(&id) {
-                    Some(live) if !live.by_caller && !self.0.shutdown.is_cancelled() => {
+                    Some(live) if live.by_caller => LightAction::Cancel,
+                    Some(_) if self.0.shutdown.is_cancelled() => {
+                        registry.tasks.remove(&id);
+                        LightAction::StayQueued
+                    }
+                    Some(live) => {
                         let token = self.0.shutdown.child_token();
                         live.cancel = Some(token.clone());
-                        Some(token)
+                        LightAction::Run(token)
                     }
-                    _ => None,
+                    None => LightAction::StayQueued,
                 }
             };
-            let ended = match cancel {
-                Some(cancel) => {
+            let ended = match action {
+                LightAction::Run(cancel) => {
+                    let _live = LiveTaskGuard {
+                        scheduler: self.clone(),
+                        id,
+                    };
                     self.run_acquired(id, &item.about, None, item.timeout, item.job, cancel)
                         .await
                 }
-                None => self.end_unstarted(id, &item.about).await,
+                LightAction::Cancel => {
+                    let _live = LiveTaskGuard {
+                        scheduler: self.clone(),
+                        id,
+                    };
+                    self.end(id, &item.about, EndState::Cancelled, None, None)
+                        .await;
+                    true
+                }
+                LightAction::StayQueued => false,
             };
-            self.registry().tasks.remove(&id);
             if ended {
                 self.forget_finished(id).await;
             }
@@ -1184,6 +1230,72 @@ impl Scheduler {
         self.end(id, about, state, result.as_deref(), message.as_deref())
             .await;
         true
+    }
+}
+
+enum LightAction {
+    Run(CancellationToken),
+    Cancel,
+    StayQueued,
+}
+
+/// Removes `id` from `registry.tasks` on normal exit, panic unwind, or
+/// forced-shutdown cancellation drop.
+struct LiveTaskGuard {
+    scheduler: Scheduler,
+    id: i64,
+}
+
+impl Drop for LiveTaskGuard {
+    fn drop(&mut self) {
+        let mut registry = self
+            .scheduler
+            .0
+            .live
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        registry.tasks.remove(&self.id);
+    }
+}
+
+/// Releases a `LightQueue` worker slot if a worker unwinds or is dropped
+/// abnormally, spawning a replacement if queued light tasks remain.
+struct LightWorkerGuard {
+    scheduler: Scheduler,
+    normal_exit: bool,
+}
+
+impl Drop for LightWorkerGuard {
+    fn drop(&mut self) {
+        if self.normal_exit {
+            return;
+        }
+        let spawn_replacement = {
+            let mut state = self
+                .scheduler
+                .0
+                .light
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            state.workers = state.workers.saturating_sub(1);
+            if !state.closed
+                && !state.queue.is_empty()
+                && state.workers < self.scheduler.0.light.max_workers
+                && !self.scheduler.0.force_shutdown.is_cancelled()
+            {
+                state.workers += 1;
+                true
+            } else {
+                false
+            }
+        };
+        if spawn_replacement {
+            let this = self.scheduler.clone();
+            self.scheduler.spawn_tracked(async move {
+                this.run_light_worker().await;
+            });
+        }
     }
 }
 
