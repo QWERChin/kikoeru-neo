@@ -96,6 +96,11 @@ fn sort(params: &Params) -> Result<Sort, HttpError> {
 const MAX_QUERY_CHARS: usize = 200;
 
 fn filter(params: &Params) -> Result<Filter, HttpError> {
+    for (name, value) in [("q", &params.q), ("va", &params.va), ("root", &params.root)] {
+        if value.as_deref().is_some_and(neo_core::text::contains_nul) {
+            return Err(HttpError::invalid_request(format!("{name} 不能包含空字符")));
+        }
+    }
     for (name, value) in [("q", &params.q), ("va", &params.va)] {
         if value
             .as_deref()
@@ -182,25 +187,11 @@ async fn page_of(
     query: ListQuery,
     page: u32,
 ) -> Result<Json<Page<WorkSummary>>, HttpError> {
-    let db = state.db();
-    // Run the page query and total count in parallel across the read pool.
-    // On page 1 with a partial page, count is skipped entirely.
-    let (items, total) = if query.offset == 0 {
-        let items = works::list(db, &query).await.map_err(HttpError::internal)?;
-        if items.len() < query.limit as usize {
-            let total = i64::try_from(items.len()).map_err(HttpError::internal)?;
-            (items, total)
-        } else {
-            let total = works::count(db, &query).await?;
-            (items, total)
-        }
-    } else {
-        let (total, items) = tokio::try_join!(
-            async { works::count(db, &query).await.map_err(HttpError::from) },
-            async { works::list(db, &query).await.map_err(HttpError::internal) },
-        )?;
-        (items, total)
-    };
+    // Execute list and count inside one read transaction so `items` and
+    // `total` share a consistent snapshot while skipping count on partial page 1.
+    let (items, total) = works::page(state.db(), &query)
+        .await
+        .map_err(HttpError::internal)?;
     Ok(Json(Page {
         items,
         page,

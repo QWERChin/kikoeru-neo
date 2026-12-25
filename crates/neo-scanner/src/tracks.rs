@@ -430,11 +430,11 @@ async fn legacy_durations(db: &Db, work_id: i64) -> Result<HashMap<String, i64>,
         .into_iter()
         .filter_map(|(path, secs)| {
             let secs = secs.as_f64().filter(|s| s.is_finite() && *s >= 0.0)?;
-            // Track lengths are far below 2^53 ms, so the cast is exact.
-            Some((
-                names::display_text(path.as_bytes()),
-                (secs * 1000.0).round() as i64,
-            ))
+            let ms = (secs * 1000.0).round();
+            if !ms.is_finite() || ms > neo_core::dto::MAX_SAFE_INTEGER as f64 {
+                return None;
+            }
+            Some((names::display_text(path.as_bytes()), ms as i64))
         })
         .collect())
 }
@@ -454,11 +454,13 @@ pub async fn dedupe_work(
             .iter()
             .position(|r| *r == c.root_id)
             .unwrap_or(usize::MAX);
-        (root, c.location_id, c.id)
+        (c.missing, root, c.location_id, c.id)
     };
-    // The kept copy of each (path, size) among the tracks that are present.
+    // Present copies always beat missing ones. When every copy is missing, the
+    // preferred root still wins deterministically so identical files never show
+    // up duplicated in work detail.
     let mut keep: HashMap<(&[u8], i64), &CopyRow> = HashMap::new();
-    for c in copies.iter().filter(|c| !c.missing) {
+    for c in &copies {
         let Some(size) = c.size else { continue };
         let slot = keep.entry((c.rel_path.as_slice(), size)).or_insert(c);
         if rank(c) < rank(slot) {

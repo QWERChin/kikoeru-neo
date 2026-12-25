@@ -56,11 +56,39 @@ pub async fn list_stored(pool: &crate::Pool) -> sqlx::Result<Vec<StoredRoot>> {
 /// Any database error.
 pub async fn list_stored_for_cleanup(pool: &crate::Pool) -> sqlx::Result<Vec<StoredRoot>> {
     let mut tx = pool.begin().await?;
-    crate::prepare_root_cleanup(&mut tx).await?;
     crate::lock_stored_roots(&mut tx).await?;
     let rows = stored_rows(&mut tx).await?;
     tx.commit().await?;
     Ok(rows)
+}
+
+/// Invalidates derived media and listing state for a root whose backing
+/// location changed or is being recreated under a previously used root ID.
+async fn invalidate_root_media(tx: &mut crate::Tx<'_>, root_id: &str) -> sqlx::Result<()> {
+    sqlx::query!(
+        "UPDATE tracks SET probe = NULL,
+             duration_ms = CASE WHEN duration_src = 'imported' THEN duration_ms END,
+             duration_src = CASE WHEN duration_src = 'imported' THEN duration_src END
+         WHERE location_id IN (SELECT id FROM work_locations WHERE root_id = $1)",
+        root_id
+    )
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query!(
+        "DELETE FROM track_analysis WHERE track_id IN
+             (SELECT t.id FROM tracks t JOIN work_locations l ON l.id = t.location_id
+              WHERE l.root_id = $1)",
+        root_id
+    )
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query!(
+        "UPDATE work_locations SET listing_hash = NULL, listed_at = NULL WHERE root_id = $1",
+        root_id
+    )
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
 }
 
 async fn stored_rows(
@@ -77,8 +105,9 @@ async fn stored_rows(
 }
 
 /// Adds a root. Returns false when a root with this id already has
-/// settings. A `roots` row left by a removed root is reused, so its
-/// locations come back on the next scan.
+/// settings. A `roots` row left by a removed root is reused, advancing its
+/// source version and invalidating stale derived media and listing markers
+/// so the new backing location cannot inherit old probes or analyses.
 ///
 /// # Errors
 /// Any database error.
@@ -94,14 +123,26 @@ pub async fn insert_stored(pool: &crate::Pool, root: &StoredRoot, now: i64) -> s
     if exists {
         return Ok(false);
     }
+    let reused = sqlx::query_scalar!(
+        r#"SELECT EXISTS (SELECT 1 FROM roots WHERE id = $1) AS "e!: bool""#,
+        root.id
+    )
+    .fetch_one(&mut *tx)
+    .await?;
     sqlx::query!(
         "INSERT INTO roots (id, display_name) VALUES ($1, $2)
-         ON CONFLICT (id) DO UPDATE SET display_name = excluded.display_name, status = 'unknown'",
+         ON CONFLICT (id) DO UPDATE SET
+             display_name = excluded.display_name,
+             status = 'unknown',
+             source_version = roots.source_version + 1",
         root.id,
         root.display_name
     )
     .execute(&mut *tx)
     .await?;
+    if reused {
+        invalidate_root_media(&mut tx, &root.id).await?;
+    }
     sqlx::query!(
         "INSERT INTO root_settings (root_id, kind, settings, created_at, updated_at)
          VALUES ($1, $2, $3, $4, $5)",
@@ -119,8 +160,8 @@ pub async fn insert_stored(pool: &crate::Pool, root: &StoredRoot, now: i64) -> s
 
 /// Replaces a stored root's display name and settings. With
 /// `location_changed`, advances the source version and invalidates derived
-/// media and listing digests even when the new source has matching file
-/// metadata. Returns false when there is no such stored root.
+/// media and listing state (including `listed_at`) even when the new source
+/// has matching file metadata. Returns false when there is no such stored root.
 ///
 /// # Errors
 /// Any database error.
@@ -158,29 +199,7 @@ pub async fn update_stored(
         )
         .execute(&mut *tx)
         .await?;
-        sqlx::query!(
-            "UPDATE tracks SET probe = NULL,
-                 duration_ms = CASE WHEN duration_src = 'imported' THEN duration_ms END,
-                 duration_src = CASE WHEN duration_src = 'imported' THEN duration_src END
-             WHERE location_id IN (SELECT id FROM work_locations WHERE root_id = $1)",
-            root.id
-        )
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query!(
-            "DELETE FROM track_analysis WHERE track_id IN
-                 (SELECT t.id FROM tracks t JOIN work_locations l ON l.id = t.location_id
-                  WHERE l.root_id = $1)",
-            root.id
-        )
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query!(
-            "UPDATE work_locations SET listing_hash = NULL WHERE root_id = $1",
-            root.id
-        )
-        .execute(&mut *tx)
-        .await?;
+        invalidate_root_media(&mut tx, &root.id).await?;
     }
     tx.commit().await?;
     Ok(true)
@@ -192,7 +211,8 @@ pub async fn update_stored(
 /// cleanup removes the rows when an administrator asks for it. Returns the
 /// works that had a location in the root, whose duplicates the caller
 /// settles in the same transaction, or `None` when there is no such stored
-/// root.
+/// root. Must be the first statement executed in `tx` so PostgreSQL can set
+/// the transaction isolation level before acquiring the advisory lock.
 ///
 /// # Errors
 /// Any database error.

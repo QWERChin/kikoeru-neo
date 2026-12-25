@@ -195,8 +195,80 @@ pub async fn cleanup(
         )
         .execute(&mut *tx)
         .await?;
-        // Progress and copies elsewhere must stop pointing at the tracks
-        // about to go; play_progress.track_id has no cascade.
+        // Promote surviving identical copies and play progress before removing
+        // tracks in this location so surviving copies stay deduplicated and
+        // playback remains resumable.
+        let referenced = sqlx::query!(
+            r#"SELECT t.id AS "id!", t.work_id, t.rel_path, t.size
+               FROM tracks t
+               WHERE t.location_id = $1
+                 AND (
+                   EXISTS (SELECT 1 FROM play_progress p WHERE p.track_id = t.id)
+                   OR EXISTS (SELECT 1 FROM tracks d WHERE d.duplicate_of = t.id AND d.location_id <> $1)
+                 )
+               ORDER BY t.id"#,
+            id
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        for old in referenced {
+            let Some(size) = old.size else {
+                continue;
+            };
+            let candidates = sqlx::query!(
+                r#"SELECT id AS "id!", duplicate_of
+                   FROM tracks
+                   WHERE work_id = $1
+                     AND location_id <> $2
+                     AND rel_path = $3
+                     AND size = $4
+                     AND (duplicate_of IS NULL OR duplicate_of = $5)
+                   ORDER BY missing_at IS NOT NULL, duplicate_of IS NOT NULL, location_id, id"#,
+                old.work_id,
+                id,
+                old.rel_path,
+                size,
+                old.id
+            )
+            .fetch_all(&mut *tx)
+            .await?;
+            let Some(winner) = candidates.first() else {
+                continue;
+            };
+            if winner.duplicate_of.is_some() {
+                sqlx::query!(
+                    "UPDATE tracks SET duplicate_of = NULL WHERE id = $1",
+                    winner.id
+                )
+                .execute(&mut *tx)
+                .await?;
+            }
+            for other in &candidates[1..] {
+                sqlx::query!(
+                    "UPDATE tracks SET duplicate_of = $1 WHERE id = $2 OR duplicate_of = $2",
+                    winner.id,
+                    other.id
+                )
+                .execute(&mut *tx)
+                .await?;
+                sqlx::query!(
+                    "UPDATE play_progress SET track_id = $1 WHERE track_id = $2",
+                    winner.id,
+                    other.id
+                )
+                .execute(&mut *tx)
+                .await?;
+            }
+            sqlx::query!(
+                "UPDATE play_progress SET track_id = $1 WHERE track_id = $2",
+                winner.id,
+                old.id
+            )
+            .execute(&mut *tx)
+            .await?;
+        }
+        // Any remaining progress or duplicate pointers have no surviving copy
+        // to promote to; clear them before deleting the location's tracks.
         sqlx::query!(
             "UPDATE play_progress SET track_id = NULL
              WHERE track_id IN (SELECT id FROM tracks WHERE location_id = $1)",

@@ -411,7 +411,21 @@ proptest! {
                                 .await
                                 .unwrap()
                         );
+                        // INV-B3-CE: relocating a stored root MUST clear both
+                        // listing_hash and listed_at so another root's scan
+                        // defers pending imported progress until re-listed.
+                        let rows: Vec<(Option<String>, Option<i64>)> = testing::rows(
+                            db,
+                            &format!(
+                                "SELECT listing_hash, listed_at FROM work_locations WHERE id = {loc_a_id}"
+                            ),
+                        )
+                        .await;
+                        let (hash, listed_at) = rows[0].clone();
+                        prop_assert_eq!(hash, None);
+                        prop_assert_eq!(listed_at, None);
                         reprobe_pending = true;
+                        has_complete_listing = false;
                     }
                     ScanOp::VanishAndRestoreViaScan => {
                         let base = base_for(base_idx);
