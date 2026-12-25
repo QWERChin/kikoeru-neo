@@ -192,7 +192,10 @@ fn push_where(sql: &mut QueryBuilder<crate::Database>, query: &ListQuery, root_v
 }
 
 /// How many works the query matches, for the page's `total`.
-pub async fn count(pool: &crate::Pool, query: &ListQuery) -> sqlx::Result<i64> {
+pub async fn count(
+    read: impl sqlx::Executor<'_, Database = crate::Database>,
+    query: &ListQuery,
+) -> sqlx::Result<i64> {
     // Favorites, history, and reviews reference `works(id) ON DELETE CASCADE`,
     // so an unfiltered count touches only the user's own index.
     if !has_work_filters(&query.filter) {
@@ -202,7 +205,7 @@ pub async fn count(pool: &crate::Pool, query: &ListQuery) -> sqlx::Result<i64> {
                     r#"SELECT COUNT(*) AS "n!: i64" FROM favorites WHERE user_id = $1"#,
                     query.user_id
                 )
-                .fetch_one(pool)
+                .fetch_one(read)
                 .await;
             }
             Scope::History => {
@@ -210,7 +213,7 @@ pub async fn count(pool: &crate::Pool, query: &ListQuery) -> sqlx::Result<i64> {
                     r#"SELECT COUNT(*) AS "n!: i64" FROM play_progress WHERE user_id = $1"#,
                     query.user_id
                 )
-                .fetch_one(pool)
+                .fetch_one(read)
                 .await;
             }
             Scope::Reviews => {
@@ -218,7 +221,7 @@ pub async fn count(pool: &crate::Pool, query: &ListQuery) -> sqlx::Result<i64> {
                     r#"SELECT COUNT(*) AS "n!: i64" FROM reviews WHERE user_id = $1"#,
                     query.user_id
                 )
-                .fetch_one(pool)
+                .fetch_one(read)
                 .await;
             }
             Scope::Library => {}
@@ -238,7 +241,7 @@ pub async fn count(pool: &crate::Pool, query: &ListQuery) -> sqlx::Result<i64> {
     };
     push_filter_joins(&mut sql, &query.filter);
     push_where(&mut sql, query, false);
-    sql.build_query_scalar().fetch_one(pool).await
+    sql.build_query_scalar().fetch_one(read).await
 }
 
 /// Joins `rr.rnd`, a 32-bit hash of each work ID mixed with the seed, for
@@ -398,7 +401,17 @@ pub async fn summary(
     .transpose()
 }
 
-pub async fn list(pool: &crate::Pool, query: &ListQuery) -> Result<Vec<WorkSummary>, ListError> {
+#[cfg(feature = "testing")]
+tokio::task_local! {
+    /// Pauses `works::page` between `list` and `count` so tests can commit
+    /// concurrent writes and verify both queries observe one read snapshot.
+    pub static AFTER_LIST: std::sync::Arc<tokio::sync::Barrier>;
+}
+
+pub async fn list(
+    read: impl sqlx::Executor<'_, Database = crate::Database>,
+    query: &ListQuery,
+) -> Result<Vec<WorkSummary>, ListError> {
     let random_seed = match (query.scope, query.sort) {
         (Scope::Library, Sort::Random { seed }) => Some(seed),
         _ => None,
@@ -417,7 +430,7 @@ pub async fn list(pool: &crate::Pool, query: &ListQuery) -> Result<Vec<WorkSumma
     sql.push_bind(i64::from(query.limit));
     sql.push(" OFFSET ");
     sql.push_bind(i64::try_from(query.offset).unwrap_or(i64::MAX));
-    let rows: Vec<Row> = sql.build_query_as().fetch_all(pool).await?;
+    let rows: Vec<Row> = sql.build_query_as().fetch_all(read).await?;
     rows.into_iter()
         .map(|row| {
             let id = row.id;
@@ -425,6 +438,30 @@ pub async fn list(pool: &crate::Pool, query: &ListQuery) -> Result<Vec<WorkSumma
                 .map_err(|reason| ListError::InvalidRow { id, reason })
         })
         .collect()
+}
+
+/// Fetches one page of works and the matching total inside a single read
+/// transaction so both queries observe the same snapshot. On page 1 with fewer
+/// rows than `limit`, the count query is skipped because the page already
+/// contains every matching work.
+pub async fn page(
+    pool: &crate::Pool,
+    query: &ListQuery,
+) -> Result<(Vec<WorkSummary>, i64), ListError> {
+    let mut tx = pool.begin().await?;
+    let items = list(&mut *tx, query).await?;
+    #[cfg(feature = "testing")]
+    if let Ok(barrier) = AFTER_LIST.try_with(std::sync::Arc::clone) {
+        barrier.wait().await;
+        barrier.wait().await;
+    }
+    let total = if query.offset == 0 && items.len() < query.limit as usize {
+        i64::try_from(items.len()).unwrap_or(i64::MAX)
+    } else {
+        count(&mut *tx, query).await?
+    };
+    tx.commit().await?;
+    Ok((items, total))
 }
 
 /// # Errors

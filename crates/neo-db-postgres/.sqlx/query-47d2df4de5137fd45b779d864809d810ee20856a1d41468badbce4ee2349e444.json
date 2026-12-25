@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE work_locations SET listing_hash = NULL, listed_at = NULL WHERE root_id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "47d2df4de5137fd45b779d864809d810ee20856a1d41468badbce4ee2349e444"
+}

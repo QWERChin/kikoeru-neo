@@ -405,11 +405,16 @@ pub mod users {
 
 pub mod works {
     pub use neo_core::db::works::*;
+    #[cfg(all(feature = "testing", feature = "postgres"))]
+    pub use neo_db_postgres::works::AFTER_LIST as AFTER_LIST_POSTGRES;
+    #[cfg(feature = "testing")]
+    pub use neo_db_sqlite::works::AFTER_LIST as AFTER_LIST_SQLITE;
 
     dispatch! { works;
         read fn count(query: &ListQuery) -> sqlx::Result<i64>;
         read fn summary(user_id: i64, work_id: i64) -> Result<Option<neo_core::dto::WorkSummary>, ListError>;
         read fn list(query: &ListQuery) -> Result<Vec<neo_core::dto::WorkSummary>, ListError>;
+        read fn page(query: &ListQuery) -> Result<(Vec<neo_core::dto::WorkSummary>, i64), ListError>;
         read fn exists(work_id: i64) -> sqlx::Result<bool>;
     }
 }

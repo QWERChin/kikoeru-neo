@@ -8,7 +8,10 @@ use std::{
     path::PathBuf,
 };
 
-use neo_core::date::is_calendar_date;
+use neo_core::{
+    date::is_calendar_date,
+    dto::{Id, MAX_SAFE_INTEGER, SafeInteger},
+};
 use serde_json::{Map, Value, json};
 use unicode_normalization::UnicodeNormalization;
 
@@ -278,8 +281,20 @@ impl Builder {
         self.report.count_source("t_circle", len(&legacy.circles));
         self.report.count_source("t_va", len(&legacy.vas));
         self.report.count_source("t_tag", len(&legacy.tags));
+        let mut seen_circles = HashMap::<i64, i64>::new();
         for (old, name) in &legacy.circles {
-            let new = circle_id(*old);
+            let Some(new) = circle_id(*old) else {
+                self.refusals.push(format!(
+                    "t_circle id={old} maps outside the valid ID range (1..={MAX_SAFE_INTEGER})"
+                ));
+                continue;
+            };
+            if let Some(first) = seen_circles.insert(new, *old) {
+                self.refusals.push(format!(
+                    "t_circle ids {first} and {old} both map to circle ID {new}"
+                ));
+                continue;
+            }
             if new != *old {
                 self.report.issue(Issue::new(
                     format!("t_circle id={old}"),
@@ -289,11 +304,31 @@ impl Builder {
             self.circle_ids.insert(*old, new);
             self.plan.circles.push((new, name.clone()));
         }
-        self.plan.vas = legacy.vas.clone();
-        self.plan.tags = legacy.tags.clone();
-        self.report.import_n("t_circle", len(&legacy.circles));
-        self.report.import_n("t_va", len(&legacy.vas));
-        self.report.import_n("t_tag", len(&legacy.tags));
+        let mut seen_vas = BTreeSet::new();
+        for (id, name) in &legacy.vas {
+            if !seen_vas.insert(id.as_str()) {
+                self.refusals.push(format!("t_va has duplicate id {id:?}"));
+                continue;
+            }
+            self.plan.vas.push((id.clone(), name.clone()));
+        }
+        let mut seen_tags = BTreeSet::new();
+        for (id, name) in &legacy.tags {
+            if Id::try_from(*id).is_err() {
+                self.refusals.push(format!(
+                    "t_tag id={id} is outside the valid ID range (1..={MAX_SAFE_INTEGER})"
+                ));
+                continue;
+            }
+            if !seen_tags.insert(*id) {
+                self.refusals.push(format!("t_tag has duplicate id {id}"));
+                continue;
+            }
+            self.plan.tags.push((*id, name.clone()));
+        }
+        self.report.import_n("t_circle", len(&self.plan.circles));
+        self.report.import_n("t_va", len(&self.plan.vas));
+        self.report.import_n("t_tag", len(&self.plan.tags));
     }
 
     /// Returns the old work ID to its index in `plan.works`.
@@ -444,6 +479,14 @@ impl Builder {
         {
             extra.insert("legacy_durations".to_owned(), d.clone());
         }
+        let rate_count = match w.rate_count {
+            Some(n) if u32::try_from(n).is_err() => {
+                self.refusals
+                    .push(format!("{at}: rate_count {n} is outside 0..={}", u32::MAX));
+                None
+            }
+            other => other,
+        };
         let created_at = self.time(w.created_at, at, "created_at");
         WorkRow {
             legacy_id: w.id,
@@ -455,7 +498,7 @@ impl Builder {
             dl_count: w.dl_count,
             price: w.price,
             rate_average: w.rate_average,
-            rate_count: w.rate_count,
+            rate_count,
             metadata_src: if w.is_custom_meta == Some(1) {
                 "manual"
             } else {
@@ -509,13 +552,21 @@ impl Builder {
     }
 
     fn relations(&mut self, legacy: &Legacy, works: &HashMap<i64, usize>) {
-        let tags: BTreeSet<i64> = legacy.tags.iter().map(|t| t.0).collect();
-        let vas: BTreeSet<&str> = legacy.vas.iter().map(|v| v.0.as_str()).collect();
+        let tags: BTreeSet<i64> = self.plan.tags.iter().map(|t| t.0).collect();
+        let vas: BTreeSet<&str> = self.plan.vas.iter().map(|v| v.0.as_str()).collect();
+        let mut seen_work_tags = BTreeSet::new();
         self.report
             .count_source("r_tag_work", len(&legacy.work_tags));
         for (work_id, tag_id) in &legacy.work_tags {
             match works.get(work_id) {
                 Some(&w) if tags.contains(tag_id) => {
+                    if !seen_work_tags.insert((w, *tag_id)) {
+                        self.refusals.push(format!(
+                            "r_tag_work has multiple rows for work {work_id} ({}) and tag {tag_id}",
+                            self.plan.works[w].code
+                        ));
+                        continue;
+                    }
                     self.plan.work_tags.push((w, *tag_id));
                     self.report.import("r_tag_work");
                 }
@@ -528,10 +579,18 @@ impl Builder {
                 ),
             }
         }
+        let mut seen_work_vas = BTreeSet::new();
         self.report.count_source("r_va_work", len(&legacy.work_vas));
         for (work_id, va_id) in &legacy.work_vas {
             match works.get(work_id) {
                 Some(&w) if vas.contains(va_id.as_str()) => {
+                    if !seen_work_vas.insert((w, va_id.as_str())) {
+                        self.refusals.push(format!(
+                            "r_va_work has multiple rows for work {work_id} ({}) and voice actor {va_id:?}",
+                            self.plan.works[w].code
+                        ));
+                        continue;
+                    }
                     self.plan.work_vas.push((w, va_id.clone()));
                     self.report.import("r_va_work");
                 }
@@ -550,6 +609,11 @@ impl Builder {
         self.report.count_source("t_user", len(&legacy.users));
         let mut index = HashMap::new();
         for u in &legacy.users {
+            if index.contains_key(&u.name) {
+                self.refusals
+                    .push(format!("t_user has duplicate user {:?}", u.name));
+                continue;
+            }
             index.insert(u.name.clone(), self.plan.users.len());
             self.plan.users.push(UserRow {
                 name: u.name.clone(),
@@ -580,10 +644,17 @@ impl Builder {
                     .skip("t_review", Issue::new(at, "user or work is not imported"));
                 continue;
             };
-            reviewed.insert((user, work));
+            if !reviewed.insert((user, work)) {
+                self.refusals.push(format!(
+                    "t_review has multiple rows for user {:?} and work {} ({})",
+                    r.user_name, r.work_id, self.plan.works[work].code
+                ));
+                continue;
+            }
             self.review(r, user, work, &at, &mut progress);
         }
 
+        let mut historied = BTreeSet::new();
         self.report
             .count_source("t_play_histroy", len(&legacy.histories));
         for h in &legacy.histories {
@@ -595,6 +666,13 @@ impl Builder {
                 );
                 continue;
             };
+            if !historied.insert((user, work)) {
+                self.refusals.push(format!(
+                    "t_play_histroy has multiple rows for user {:?} and work {} ({})",
+                    h.user_name, h.work_id, self.plan.works[work].code
+                ));
+                continue;
+            }
             if reviewed.contains(&(user, work)) {
                 self.report.preflight.review_history_overlap += 1;
             }
@@ -612,6 +690,14 @@ impl Builder {
         progress: &mut BTreeMap<(usize, usize), ProgressRow>,
     ) {
         let updated_at = r.updated_at.or(r.created_at);
+        if let Some(ms) = updated_at
+            && SafeInteger::try_from(ms).is_err()
+        {
+            self.refusals.push(format!(
+                "{at}: updated_at {ms} is outside the safe integer range"
+            ));
+            return;
+        }
         match r.progress.as_deref() {
             Some("marked") => {
                 let at_time = self.time(updated_at, at, "updated_at");
@@ -693,6 +779,12 @@ impl Builder {
                 });
                 (p.position_ms, source, STATE_PENDING)
             }
+            Err(BadState::PositionOutOfRange) => {
+                self.refusals.push(format!(
+                    "{at}: play position exceeds the safe integer range (0..={MAX_SAFE_INTEGER} ms)"
+                ));
+                return;
+            }
             Err(reason) => {
                 self.report.issue(Issue::new(at, reason.message()));
                 let source = json!({
@@ -744,6 +836,7 @@ pub struct ParsedState {
 #[derive(Debug, Clone, PartialEq)]
 pub enum BadState {
     NotJson,
+    PositionOutOfRange,
     NoQueue { position_ms: i64 },
     IndexOutOfRange { position_ms: i64 },
     NoTitle { position_ms: i64 },
@@ -753,6 +846,7 @@ impl BadState {
     pub fn message(&self) -> &'static str {
         match self {
             Self::NotJson => "state is not a JSON object",
+            Self::PositionOutOfRange => "play position exceeds the safe integer range",
             Self::NoQueue { .. } => "state has no queue array or integer index",
             Self::IndexOutOfRange { .. } => "index is outside the queue",
             Self::NoTitle { .. } => "queue item has no title",
@@ -761,7 +855,7 @@ impl BadState {
 
     fn position_ms(&self) -> i64 {
         match self {
-            Self::NotJson => 0,
+            Self::NotJson | Self::PositionOutOfRange => 0,
             Self::NoQueue { position_ms }
             | Self::IndexOutOfRange { position_ms }
             | Self::NoTitle { position_ms } => *position_ms,
@@ -782,18 +876,27 @@ impl ParsedState {
 
 /// Parses an old `{queue, index, seconds}` play state. A missing, negative or
 /// non-numeric `seconds` becomes position 0 rather than a failure, because
-/// the queue item alone is still worth matching.
+/// the queue item alone is still worth matching. Positions exceeding
+/// `MAX_SAFE_INTEGER` milliseconds are rejected so imported rows never break
+/// DTO serialization.
 pub fn parse_state(state: &str) -> Result<ParsedState, BadState> {
     let Ok(Value::Object(mut obj)) = serde_json::from_str::<Value>(state) else {
         return Err(BadState::NotJson);
     };
-    let seconds = obj
+    let raw_seconds = obj
         .get("seconds")
         .and_then(Value::as_f64)
-        .filter(|s| s.is_finite() && *s >= 0.0)
-        .unwrap_or(0.0);
-    // Seconds of an audio file are far below 2^53 ms, so the cast is exact.
-    let position_ms = (seconds * 1000.0).round() as i64;
+        .filter(|s| s.is_finite() && *s >= 0.0);
+    let (seconds, position_ms) = match raw_seconds {
+        Some(s) => {
+            let ms = (s * 1000.0).round();
+            if !ms.is_finite() || ms > MAX_SAFE_INTEGER as f64 {
+                return Err(BadState::PositionOutOfRange);
+            }
+            (s, ms as i64)
+        }
+        None => (0.0, 0),
+    };
     let index = obj.get("index").and_then(Value::as_u64);
     let (Some(Value::Array(mut queue)), Some(index)) = (obj.remove("queue"), index) else {
         return Err(BadState::NoQueue { position_ms });
@@ -855,12 +958,13 @@ pub(crate) fn windows_dirs_in(works: &[Work]) -> bool {
 /// DLsite circle ID can land.
 const CUSTOM_CIRCLE_BASE: i64 = 9_000_000_000;
 
-fn circle_id(old: i64) -> i64 {
-    if old > 0 {
+fn circle_id(old: i64) -> Option<i64> {
+    let mapped = if old > 0 {
         old
     } else {
-        CUSTOM_CIRCLE_BASE - old
-    }
+        CUSTOM_CIRCLE_BASE.checked_sub(old)?
+    };
+    Id::try_from(mapped).ok().map(i64::from)
 }
 
 fn len<T>(v: &[T]) -> u64 {

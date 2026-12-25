@@ -90,7 +90,3 @@ impl Db {
 async fn lock_stored_roots(_tx: &mut Tx<'_>) -> sqlx::Result<()> {
     Ok(())
 }
-
-async fn prepare_root_cleanup(_tx: &mut Tx<'_>) -> sqlx::Result<()> {
-    Ok(())
-}

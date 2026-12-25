@@ -17,6 +17,7 @@ pub struct Valid {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputError {
     Rating,
+    NulByte,
     TooLong,
     Empty,
 }
@@ -28,6 +29,9 @@ pub enum InputError {
 pub fn validate(input: &ReviewInput) -> Result<Valid, InputError> {
     if input.rating.is_some_and(|r| !RATINGS.contains(&r)) {
         return Err(InputError::Rating);
+    }
+    if input.text.as_deref().is_some_and(crate::text::contains_nul) {
+        return Err(InputError::NulByte);
     }
     let text = clean(input.text.as_deref());
     if text
@@ -130,6 +134,18 @@ mod tests {
             Err(InputError::Empty)
         );
         assert_eq!(validate(&input(None, None)), Err(InputError::Empty));
+    }
+
+    #[test]
+    fn rejects_nul_bytes_in_text() {
+        assert_eq!(
+            validate(&input(Some(5), Some("hello\0world"))),
+            Err(InputError::NulByte)
+        );
+        assert_eq!(
+            validate(&input(None, Some(" \0 "))),
+            Err(InputError::NulByte)
+        );
     }
 
     #[test]
