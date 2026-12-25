@@ -44,11 +44,43 @@ const OVERLAY_TITLE_BAR: &str = "window.__KIKOERU_NEO_TITLE_BAR__ = 'overlay';";
 #[cfg(target_os = "macos")]
 const TRAFFIC_LIGHTS: tauri::LogicalPosition<f64> = tauri::LogicalPosition { x: 16.0, y: 18.0 };
 
-/// Lets a page move and zoom its window from a `data-tauri-drag-region`,
+/// Lets a trusted page move and zoom its window from a `data-tauri-drag-region`,
 /// which the overlay title bar needs because the page covers the real one.
 const WINDOW_DRAG: [&str; 2] = [
     "core:window:allow-start-dragging",
     "core:window:allow-internal-toggle-maximize",
+];
+
+/// Permissions granted to the embedded local backend page.
+const LOCAL_PERMISSIONS: &[&str] = &[
+    "allow-desktop-state",
+    "allow-switch-mode",
+    "allow-pick-folder",
+    "allow-import-discover",
+    "allow-import-preview",
+    "allow-import-run",
+    "allow-media-state",
+    "allow-lyrics-toggle",
+    "allow-lyrics-lines",
+    "allow-open-log-dir",
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
+    WINDOW_DRAG[0],
+    WINDOW_DRAG[1],
+];
+
+/// Permissions granted to a remote server page. Deliberately omits
+/// `core:window:allow-internal-toggle-maximize`, whose built-in Tauri command
+/// accepts any window label, so an untrusted server cannot maximize or
+/// manipulate the always-on-top `lyrics` overlay window.
+const REMOTE_PERMISSIONS: &[&str] = &[
+    "allow-switch-mode",
+    "allow-media-state",
+    "allow-lyrics-toggle",
+    "allow-lyrics-lines",
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
+    "core:window:allow-start-dragging",
 ];
 
 struct Shell {
@@ -116,12 +148,16 @@ fn next_label<R: tauri::Runtime>(app: &AppHandle<R>) -> String {
 }
 
 /// Replaces the main window with a window called `label` showing `url`.
+/// When `accepts_lyrics` is true, `label` becomes the sole window authorized
+/// to publish `lyrics_lines`; otherwise lyrics updates are rejected until a
+/// playing window opens.
 fn open_window<R: tauri::Runtime>(
     app: &AppHandle<R>,
     label: String,
     url: WebviewUrl,
     stay: Stay,
     init: Option<String>,
+    accepts_lyrics: bool,
 ) -> Result<(), String> {
     let mut builder = WebviewWindowBuilder::new(app, &label, url)
         .title("kikoeru-neo")
@@ -174,12 +210,19 @@ fn open_window<R: tauri::Runtime>(
             let _ = hidden.hide();
         }
     });
+    // Revoke the outgoing playing window before queuing async destruction so
+    // late `lyrics_lines` IPCs from the dying webview cannot repopulate state.
+    if accepts_lyrics {
+        lyrics::activate(app, &label);
+    } else {
+        lyrics::forget(app);
+    }
+    lyrics::close(app);
     for (other, old) in app.webview_windows() {
-        if other != label {
+        if other != label && other != lyrics::LABEL {
             let _ = old.destroy();
         }
     }
-    lyrics::forget(app);
     Ok(())
 }
 
@@ -191,6 +234,7 @@ fn open_picker<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<(), String> {
         WebviewUrl::App(PICKER.into()),
         Stay::Bundled,
         None,
+        false,
     )
 }
 
@@ -211,39 +255,26 @@ async fn open_local(app: &AppHandle) -> Result<(), String> {
     let port = started.port();
     *server = Some(started);
     drop(server);
-    renew_daily(app.clone(), port);
     let label = next_label(app);
     allow_page(
         app,
         &label,
         &format!("http://127.0.0.1:{port}"),
-        &[
-            "allow-desktop-state",
-            "allow-switch-mode",
-            "allow-pick-folder",
-            "allow-import-discover",
-            "allow-import-preview",
-            "allow-import-run",
-            "allow-media-state",
-            "allow-lyrics-toggle",
-            "allow-lyrics-lines",
-            "allow-open-log-dir",
-            "core:event:allow-listen",
-            "core:event:allow-unlisten",
-            WINDOW_DRAG[0],
-            WINDOW_DRAG[1],
-        ],
+        LOCAL_PERMISSIONS,
     )?;
     let url = format!("http://127.0.0.1:{port}/")
         .parse()
         .expect("a loopback URL");
     open_window(
         app,
-        label,
+        label.clone(),
         WebviewUrl::External(url),
         Stay::Origin(format!("http://127.0.0.1:{port}")),
         Some(local::init_script(port, &token)),
-    )
+        true,
+    )?;
+    renew_daily(app.clone(), port, label);
+    Ok(())
 }
 
 fn open_server(app: &AppHandle, url: url::Url) -> Result<(), String> {
@@ -252,35 +283,46 @@ fn open_server(app: &AppHandle, url: url::Url) -> Result<(), String> {
     // window and going back to the picker, and nothing else. Its login page is where a user
     // connected to the wrong server looks for the way out.
     let label = next_label(app);
-    allow_page(
-        app,
-        &label,
-        &origin,
-        &[
-            "allow-switch-mode",
-            "allow-media-state",
-            "allow-lyrics-toggle",
-            "allow-lyrics-lines",
-            "core:event:allow-listen",
-            "core:event:allow-unlisten",
-            WINDOW_DRAG[0],
-            WINDOW_DRAG[1],
-        ],
-    )?;
+    allow_page(app, &label, &origin, REMOTE_PERMISSIONS)?;
     let stay = Stay::Origin(url.origin().ascii_serialization());
-    open_window(app, label, WebviewUrl::External(url), stay, None)
+    open_window(app, label, WebviewUrl::External(url), stay, None, true)
+}
+
+/// Writes a renewed session token only into the local player window whose
+/// current URL matches the embedded backend's loopback origin. Never targets
+/// the bundled `lyrics` or picker (`tauri://localhost`) windows.
+fn renew_local_window<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    label: &str,
+    port: u16,
+    token: &str,
+) -> bool {
+    if label == lyrics::LABEL {
+        return false;
+    }
+    let Some(window) = app.get_webview_window(label) else {
+        return false;
+    };
+    let expected = Stay::Origin(format!("http://127.0.0.1:{port}"));
+    let Ok(url) = window.url() else {
+        return false;
+    };
+    if !expected.allows(&url) {
+        return false;
+    }
+    window.eval(local::renew_script(port, token)).is_ok()
 }
 
 /// Writes a fresh session token into the local page once a day, well
 /// inside the token's 30-day life, for as long as this backend runs.
-fn renew_daily(app: AppHandle, port: u16) {
+fn renew_daily(app: AppHandle, port: u16, label: String) {
     const EVERY: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
     tauri::async_runtime::spawn(async move {
         loop {
             tokio::time::sleep(EVERY).await;
             let shell = app.state::<Shell>();
-            let server = shell.server.lock().await;
-            let Some(server) = server.as_ref().filter(|s| s.port() == port) else {
+            let guard = shell.server.lock().await;
+            let Some(server) = guard.as_ref().filter(|s| s.port() == port) else {
                 return;
             };
             let token = match server.session_token(local::ADMIN).await {
@@ -290,9 +332,8 @@ fn renew_daily(app: AppHandle, port: u16) {
                     continue;
                 }
             };
-            for window in app.webview_windows().into_values() {
-                let _ = window.eval(local::renew_script(&token));
-            }
+            drop(guard);
+            renew_local_window(&app, &label, port, &token);
         }
     });
 }
@@ -381,26 +422,117 @@ fn server_base(landed: &url::Url) -> Option<url::Url> {
     Some(base)
 }
 
+const MAX_SERVER_REDIRECTS: usize = 10;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RedirectRejection {
+    CrossHost(String),
+    SchemeDowngrade,
+    UnsupportedScheme(String),
+    Userinfo,
+    TooMany,
+}
+
+impl std::fmt::Display for RedirectRejection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::CrossHost(host) => write!(f, "这个服务器把请求转到了另一个主机：{host}"),
+            Self::SchemeDowngrade => write!(f, "这个服务器试图把 HTTPS 连接降级为 HTTP"),
+            Self::UnsupportedScheme(_) => write!(f, "这个服务器把请求转到了不支持的协议"),
+            Self::Userinfo => write!(f, "这个服务器把请求转到了带认证信息的地址"),
+            Self::TooMany => write!(f, "这个服务器重定向次数过多"),
+        }
+    }
+}
+
+impl std::error::Error for RedirectRejection {}
+
+/// Validates each intermediate redirect hop during server discovery: rejects
+/// cross-host redirects, HTTPS -> HTTP downgrades (from either an HTTPS start
+/// URL or an earlier HTTP -> HTTPS upgrade), non-HTTP(S) schemes, userinfo,
+/// and excessive redirect chains before any follow-up request is sent.
+fn validate_redirect_hop(
+    initial: &url::Url,
+    previous: &[url::Url],
+    next: &url::Url,
+) -> Result<(), RedirectRejection> {
+    if previous.len() > MAX_SERVER_REDIRECTS {
+        return Err(RedirectRejection::TooMany);
+    }
+    if !matches!(next.scheme(), "http" | "https") {
+        return Err(RedirectRejection::UnsupportedScheme(
+            next.scheme().to_owned(),
+        ));
+    }
+    if !next.username().is_empty() || next.password().is_some() {
+        return Err(RedirectRejection::Userinfo);
+    }
+    let was_https = initial.scheme() == "https" || previous.iter().any(|u| u.scheme() == "https");
+    if was_https && next.scheme() != "https" {
+        return Err(RedirectRejection::SchemeDowngrade);
+    }
+    if next.host() != initial.host() {
+        return Err(RedirectRejection::CrossHost(
+            next.host_str().unwrap_or_default().to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn check_server_redirect_policy(initial: &url::Url) -> reqwest::redirect::Policy {
+    let initial = initial.clone();
+    reqwest::redirect::Policy::custom(move |attempt| {
+        match validate_redirect_hop(&initial, attempt.previous(), attempt.url()) {
+            Ok(()) => attempt.follow(),
+            Err(reason) => attempt.error(reason),
+        }
+    })
+}
+
+fn check_server_error(err: reqwest::Error) -> String {
+    let mut source = std::error::Error::source(&err);
+    while let Some(inner) = source {
+        if let Some(rejection) = inner.downcast_ref::<RedirectRejection>() {
+            return rejection.to_string();
+        }
+        source = inner.source();
+    }
+    format!("连不上这个服务器：{}", err.without_url())
+}
+
 /// A kikoeru-neo server answers `/api/health` with `{"status":"ok"}`.
 /// Returns the server's address after redirects, such as http to https,
 /// since the window is pinned to that origin.
 async fn check_server(url: &url::Url) -> Result<url::Url, String> {
     let health = url.join("api/health").map_err(|e| e.to_string())?;
-    let answer = reqwest::Client::new()
+    // Enforce same-host and no-downgrade on every redirect hop, not just the
+    // final URL, so a server cannot bounce through an attacker host or strip
+    // HTTPS on the way to `/api/health`.
+    let client = reqwest::Client::builder()
+        .redirect(check_server_redirect_policy(url))
+        .build()
+        .map_err(|e| format!("无法初始化网络客户端：{e}"))?;
+    let answer = client
         .get(health)
         .timeout(std::time::Duration::from_secs(10))
         .send()
         .await
-        .map_err(|e| format!("连不上这个服务器：{}", e.without_url()))?;
+        .map_err(check_server_error)?;
     let landed = answer.url().clone();
-    // An upgrade to https or another port is fine; another host is not,
-    // or anyone on the path of a plain http request could pin the app to
-    // their own site.
-    if landed.host_str() != url.host_str() {
-        return Err(format!(
-            "这个服务器把请求转到了另一个主机：{}",
-            landed.host_str().unwrap_or_default()
-        ));
+    if !matches!(landed.scheme(), "http" | "https") {
+        return Err(RedirectRejection::UnsupportedScheme(landed.scheme().to_owned()).to_string());
+    }
+    if url.scheme() == "https" && landed.scheme() != "https" {
+        return Err(RedirectRejection::SchemeDowngrade.to_string());
+    }
+    if landed.host() != url.host() {
+        return Err(
+            RedirectRejection::CrossHost(landed.host_str().unwrap_or_default().to_owned())
+                .to_string(),
+        );
+    }
+    if !landed.username().is_empty() || landed.password().is_some() {
+        return Err(RedirectRejection::Userinfo.to_string());
     }
     let body: serde_json::Value = answer
         .json()
@@ -830,6 +962,14 @@ mod tests {
             .manage(lyrics::Lyrics::default())
             .build(mock_context(noop_assets()))
             .unwrap();
+        let player = WebviewWindowBuilder::new(
+            app.handle(),
+            "main-playing",
+            WebviewUrl::External("https://k.example/".parse().unwrap()),
+        )
+        .build()
+        .unwrap();
+        lyrics::activate(app.handle(), player.label());
         let lines = dto::LyricsLines {
             current: Some("第一句".into()),
             spoken: true,
@@ -837,10 +977,18 @@ mod tests {
             title: Some("Tr01".into()),
             playing: true,
         };
-        lyrics::lyrics_lines(app.handle().clone(), lines.clone());
-        assert_eq!(lyrics::lyrics_now(app.handle().clone()), Some(lines));
+        lyrics::lyrics_lines(app.handle().clone(), player.clone(), lines.clone());
+        assert_eq!(
+            lyrics::lyrics_now(app.handle().clone()),
+            Some(lines.clone())
+        );
 
         switch_mode(app.handle().clone()).await.unwrap();
+        assert_eq!(lyrics::lyrics_now(app.handle().clone()), None);
+
+        // INV-A2: A dying outgoing player webview's late IPC after switch_mode
+        // must never repopulate Lyrics.lines.
+        lyrics::lyrics_lines(app.handle().clone(), player, lines);
         assert_eq!(lyrics::lyrics_now(app.handle().clone()), None);
     }
 
@@ -851,9 +999,9 @@ mod tests {
             ..proptest::prelude::ProptestConfig::default()
         })]
 
-        /// Commit 48ed3557: Across arbitrary sequences of lyrics updates and mode switches,
-        /// `switch_mode` ALWAYS clears stored lyrics so a lyrics window opened from the
-        /// picker never displays a track from the closed playing page.
+        /// Commit 48ed3557 + INV-A2: Across arbitrary sequences of lyrics updates and
+        /// mode switches, `switch_mode` ALWAYS clears stored lyrics and rejects any
+        /// late `lyrics_lines` from dying outgoing player windows.
         #[test]
         fn switch_mode_always_forgets_arbitrary_lyrics_history(
             updates_before in proptest::collection::vec(
@@ -894,7 +1042,17 @@ mod tests {
                     .build(mock_context(noop_assets()))
                     .unwrap();
 
+                let mut previous_players = Vec::new();
                 for round in 0..switches {
+                    let label = format!("player-{round}");
+                    let player = WebviewWindowBuilder::new(
+                        app.handle(),
+                        &label,
+                        WebviewUrl::External("https://k.example/".parse().unwrap()),
+                    )
+                    .build()
+                    .unwrap();
+                    lyrics::activate(app.handle(), &label);
                     let mut latest = None;
                     for (current, spoken, title, playing) in &updates_before {
                         let lines = dto::LyricsLines {
@@ -904,16 +1062,552 @@ mod tests {
                             title: title.clone(),
                             playing: *playing,
                         };
-                        lyrics::lyrics_lines(app.handle().clone(), lines.clone());
+                        lyrics::lyrics_lines(app.handle().clone(), player.clone(), lines.clone());
                         latest = Some(lines);
                     }
                     proptest::prop_assert_eq!(lyrics::lyrics_now(app.handle().clone()), latest);
                     switch_mode(app.handle().clone()).await.unwrap();
                     proptest::prop_assert_eq!(lyrics::lyrics_now(app.handle().clone()), None);
+                    previous_players.push(player);
+                    for stale in &previous_players {
+                        let late = dto::LyricsLines {
+                            current: Some(format!("stale-{round}")),
+                            spoken: true,
+                            next: None,
+                            title: Some("Old".into()),
+                            playing: true,
+                        };
+                        lyrics::lyrics_lines(app.handle().clone(), stale.clone(), late);
+                        proptest::prop_assert_eq!(lyrics::lyrics_now(app.handle().clone()), None);
+                    }
                 }
                 Ok(())
             })?;
         }
+    }
+
+    #[test]
+    fn inv_a2_open_window_switches_authorized_lyrics_source() {
+        use tauri::test::{mock_builder, mock_context, noop_assets};
+
+        let dir = tempfile::tempdir().unwrap();
+        let app = mock_builder()
+            .manage(Shell {
+                config_file: dir.path().join("desktop.json"),
+                config: Mutex::new(DesktopConfig::default()),
+                server: tokio::sync::Mutex::new(None),
+                transition: tokio::sync::Mutex::new(()),
+                import_pick: Mutex::new(None),
+                import_read_barrier: None,
+                last_error: Mutex::new(None),
+                windows: AtomicU64::new(0),
+                web: std::sync::Arc::new(|_| None),
+            })
+            .manage(lyrics::Lyrics::default())
+            .build(mock_context(noop_assets()))
+            .unwrap();
+
+        let line = |s: &str| dto::LyricsLines {
+            current: Some(s.to_owned()),
+            spoken: true,
+            next: None,
+            title: Some("T".into()),
+            playing: true,
+        };
+
+        let l0 = next_label(app.handle());
+        open_window(
+            app.handle(),
+            l0.clone(),
+            WebviewUrl::External("http://127.0.0.1:4321/".parse().unwrap()),
+            Stay::Origin("http://127.0.0.1:4321".into()),
+            None,
+            true,
+        )
+        .unwrap();
+        let w0 = app.get_webview_window(&l0).unwrap();
+        lyrics::lyrics_lines(app.handle().clone(), w0.clone(), line("w0"));
+        assert_eq!(lyrics::lyrics_now(app.handle().clone()), Some(line("w0")));
+
+        // Opening the picker clears lyrics and rejects both the dying player and the picker.
+        open_picker(app.handle()).unwrap();
+        let picker = app.get_webview_window("main-1").unwrap();
+        assert_eq!(lyrics::lyrics_now(app.handle().clone()), None);
+        lyrics::lyrics_lines(app.handle().clone(), w0.clone(), line("late-w0"));
+        lyrics::lyrics_lines(app.handle().clone(), picker, line("from-picker"));
+        assert_eq!(lyrics::lyrics_now(app.handle().clone()), None);
+
+        // Opening a new playing window authorizes only the new label.
+        let l2 = next_label(app.handle());
+        open_window(
+            app.handle(),
+            l2.clone(),
+            WebviewUrl::External("https://k.example/".parse().unwrap()),
+            Stay::Origin("https://k.example".into()),
+            None,
+            true,
+        )
+        .unwrap();
+        let w2 = app.get_webview_window(&l2).unwrap();
+        lyrics::lyrics_lines(app.handle().clone(), w0, line("late-w0-again"));
+        assert_eq!(lyrics::lyrics_now(app.handle().clone()), None);
+        lyrics::lyrics_lines(app.handle().clone(), w2, line("w2"));
+        assert_eq!(lyrics::lyrics_now(app.handle().clone()), Some(line("w2")));
+    }
+
+    #[test]
+    fn inv_a4_renew_local_window_isolates_token_from_lyrics_and_non_local_windows() {
+        use tauri::test::{mock_builder, mock_context, noop_assets};
+
+        let app = mock_builder().build(mock_context(noop_assets())).unwrap();
+        WebviewWindowBuilder::new(
+            app.handle(),
+            "main-local",
+            WebviewUrl::External("http://127.0.0.1:4321/works/1".parse().unwrap()),
+        )
+        .build()
+        .unwrap();
+        WebviewWindowBuilder::new(
+            app.handle(),
+            lyrics::LABEL,
+            WebviewUrl::App("desktop-lyrics".into()),
+        )
+        .build()
+        .unwrap();
+        WebviewWindowBuilder::new(app.handle(), "main-picker", WebviewUrl::App(PICKER.into()))
+            .build()
+            .unwrap();
+        WebviewWindowBuilder::new(
+            app.handle(),
+            "main-other-port",
+            WebviewUrl::External("http://127.0.0.1:9999/".parse().unwrap()),
+        )
+        .build()
+        .unwrap();
+        WebviewWindowBuilder::new(
+            app.handle(),
+            "main-remote",
+            WebviewUrl::External("https://remote.example/".parse().unwrap()),
+        )
+        .build()
+        .unwrap();
+
+        assert!(renew_local_window(
+            app.handle(),
+            "main-local",
+            4321,
+            "local-jwt"
+        ));
+        assert!(!renew_local_window(
+            app.handle(),
+            lyrics::LABEL,
+            4321,
+            "local-jwt"
+        ));
+        assert!(!renew_local_window(
+            app.handle(),
+            "main-picker",
+            4321,
+            "local-jwt"
+        ));
+        assert!(!renew_local_window(
+            app.handle(),
+            "main-other-port",
+            4321,
+            "local-jwt"
+        ));
+        assert!(!renew_local_window(
+            app.handle(),
+            "main-remote",
+            4321,
+            "local-jwt"
+        ));
+        assert!(!renew_local_window(
+            app.handle(),
+            "missing",
+            4321,
+            "local-jwt"
+        ));
+
+        // Structural guard: renew_daily must never iterate all webview windows.
+        let lib_src = include_str!("lib.rs");
+        let renew_body = lib_src
+            .split("fn renew_daily(")
+            .nth(1)
+            .and_then(|rest| rest.split("/// Grants `permissions`").next())
+            .expect("lib.rs must define renew_daily");
+        assert!(
+            !renew_body.contains("webview_windows("),
+            "renew_daily must not broadcast eval across all webview_windows()"
+        );
+        assert!(
+            renew_body.contains("renew_local_window("),
+            "renew_daily must target only the local player window via renew_local_window"
+        );
+    }
+
+    #[test]
+    fn a_s3_remote_capabilities_exclude_toggle_maximize_and_privileged_commands() {
+        use tauri::ipc::RuntimeCapability;
+        use tauri::utils::acl::capability::CapabilityFile;
+
+        assert!(
+            !REMOTE_PERMISSIONS.contains(&"core:window:allow-internal-toggle-maximize"),
+            "remote pages must not receive core:window:allow-internal-toggle-maximize"
+        );
+        for &perm in REMOTE_PERMISSIONS {
+            if perm.starts_with("core:window:") {
+                assert_eq!(
+                    perm, "core:window:allow-start-dragging",
+                    "unexpected remote core:window permission: {perm}"
+                );
+            }
+            assert!(
+                !perm.starts_with("core:event:allow-emit"),
+                "remote pages must not emit Tauri events: {perm}"
+            );
+        }
+        for forbidden in [
+            "allow-desktop-state",
+            "allow-use-local",
+            "allow-use-server",
+            "allow-pick-folder",
+            "allow-open-log-dir",
+            "allow-import-discover",
+            "allow-import-preview",
+            "allow-import-run",
+            "allow-lyrics-now",
+            "allow-lyrics-lock",
+            "allow-lyrics-control",
+            "core:window:allow-internal-toggle-maximize",
+            "core:window:allow-maximize",
+            "core:window:allow-destroy",
+            "core:window:allow-close",
+        ] {
+            assert!(
+                !REMOTE_PERMISSIONS.contains(&forbidden),
+                "remote pages must not receive {forbidden}"
+            );
+        }
+
+        let built = page_capability("main-5", "https://remote.example", REMOTE_PERMISSIONS).build();
+        let CapabilityFile::Capability(capability) = built else {
+            panic!("one capability");
+        };
+        assert!(!capability.local);
+        assert_eq!(capability.windows, ["main-5"]);
+        assert_eq!(
+            capability.remote.map(|r| r.urls),
+            Some(vec!["https://remote.example/*".to_owned()])
+        );
+        let serialized = serde_json::to_string(&capability.permissions).unwrap();
+        assert!(
+            !serialized.contains("internal-toggle-maximize"),
+            "{serialized}"
+        );
+    }
+
+    #[test]
+    fn inv_c3_validate_redirect_hop_rejects_downgrades_cross_host_and_unsafe_hops() {
+        let u = |s: &str| url::Url::parse(s).unwrap();
+
+        // Allowed: HTTP -> HTTPS upgrade on same host, same-host port/path change, HTTPS -> HTTPS.
+        assert_eq!(
+            validate_redirect_hop(
+                &u("http://k.example/"),
+                &[u("http://k.example/api/health")],
+                &u("https://k.example/api/health")
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            validate_redirect_hop(
+                &u("http://k.example/"),
+                &[u("http://k.example/api/health")],
+                &u("http://K.EXAMPLE:8443/neo/api/health")
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            validate_redirect_hop(
+                &u("https://[::1]:8443/"),
+                &[u("https://[::1]:8443/api/health")],
+                &u("https://[::1]:9443/api/health")
+            ),
+            Ok(())
+        );
+
+        // Rejected: direct HTTPS -> HTTP downgrade.
+        assert_eq!(
+            validate_redirect_hop(
+                &u("https://k.example/"),
+                &[u("https://k.example/api/health")],
+                &u("http://k.example/api/health")
+            ),
+            Err(RedirectRejection::SchemeDowngrade)
+        );
+        // Rejected: multi-hop HTTP -> HTTPS -> HTTP downgrade.
+        assert_eq!(
+            validate_redirect_hop(
+                &u("http://k.example/"),
+                &[
+                    u("http://k.example/api/health"),
+                    u("https://k.example/v2/api/health")
+                ],
+                &u("http://k.example/api/health"),
+            ),
+            Err(RedirectRejection::SchemeDowngrade)
+        );
+        // Rejected: cross-host hop (including IP vs localhost).
+        assert_eq!(
+            validate_redirect_hop(
+                &u("https://k.example/"),
+                &[u("https://k.example/api/health")],
+                &u("https://evil.example/bounce")
+            ),
+            Err(RedirectRejection::CrossHost("evil.example".into()))
+        );
+        assert_eq!(
+            validate_redirect_hop(
+                &u("http://127.0.0.1:8080/"),
+                &[u("http://127.0.0.1:8080/api/health")],
+                &u("http://localhost:8080/api/health")
+            ),
+            Err(RedirectRejection::CrossHost("localhost".into()))
+        );
+        // Rejected: non-HTTP(S) scheme, userinfo, and > MAX_SERVER_REDIRECTS hops.
+        assert_eq!(
+            validate_redirect_hop(
+                &u("http://k.example/"),
+                &[u("http://k.example/api/health")],
+                &u("ftp://k.example/api/health")
+            ),
+            Err(RedirectRejection::UnsupportedScheme("ftp".into()))
+        );
+        assert_eq!(
+            validate_redirect_hop(
+                &u("http://k.example/"),
+                &[u("http://k.example/api/health")],
+                &u("http://u:p@k.example/api/health")
+            ),
+            Err(RedirectRejection::Userinfo)
+        );
+        let ten: Vec<url::Url> = (0..MAX_SERVER_REDIRECTS)
+            .map(|i| u(&format!("http://k.example/{i}")))
+            .collect();
+        assert_eq!(
+            validate_redirect_hop(&u("http://k.example/"), &ten, &u("http://k.example/ok")),
+            Ok(())
+        );
+        let eleven: Vec<url::Url> = (0..=MAX_SERVER_REDIRECTS)
+            .map(|i| u(&format!("http://k.example/{i}")))
+            .collect();
+        assert_eq!(
+            validate_redirect_hop(
+                &u("http://k.example/"),
+                &eleven,
+                &u("http://k.example/too-far")
+            ),
+            Err(RedirectRejection::TooMany)
+        );
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig {
+            cases: 64,
+            failure_persistence: None,
+            ..proptest::prelude::ProptestConfig::default()
+        })]
+
+        /// INV-C3-CE: For arbitrary multi-hop redirect chains, `validate_redirect_hop`
+        /// accepts a hop if and only if the hop count is within limit, the scheme is
+        /// http/https without userinfo, the host matches the initial host, and no
+        /// HTTPS -> HTTP downgrade occurs at any point in the chain.
+        #[test]
+        fn inv_c3_redirect_policy_never_allows_downgrade_or_cross_host_at_any_hop(
+            initial_https in proptest::prelude::any::<bool>(),
+            hops in proptest::collection::vec(
+                (
+                    proptest::sample::select(vec!["http", "https", "ftp"]),
+                    proptest::sample::select(vec!["k.example", "evil.example", "127.0.0.1"]),
+                    proptest::sample::select(vec![80u16, 443, 8080, 8443]),
+                    proptest::prelude::any::<bool>(),
+                ),
+                1..=12,
+            ),
+        ) {
+            let initial_scheme = if initial_https { "https" } else { "http" };
+            let initial = url::Url::parse(&format!("{initial_scheme}://k.example/")).unwrap();
+            let mut previous = vec![initial.join("api/health").unwrap()];
+            let mut seen_https = initial_https;
+
+            for (scheme, host, port, has_userinfo) in hops {
+                let auth = if has_userinfo { "u:p@" } else { "" };
+                let next = url::Url::parse(&format!("{scheme}://{auth}{host}:{port}/api/health")).unwrap();
+                let res = validate_redirect_hop(&initial, &previous, &next);
+
+                let expected_ok = previous.len() <= MAX_SERVER_REDIRECTS
+                    && matches!(scheme, "http" | "https")
+                    && !has_userinfo
+                    && !(seen_https && scheme != "https")
+                    && host == "k.example";
+                proptest::prop_assert_eq!(
+                    res.is_ok(),
+                    expected_ok,
+                    "initial={} prev={:?} next={} res={:?}",
+                    initial,
+                    previous,
+                    next,
+                    res
+                );
+                if res.is_err() {
+                    break;
+                }
+                if scheme == "https" {
+                    seen_https = true;
+                }
+                previous.push(next);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn inv_c3_check_server_enforces_redirect_policy_on_every_hop() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        fn spawn_http_server(
+            max_requests: usize,
+            handler: impl Fn(&str) -> String + Send + 'static,
+        ) -> (u16, Arc<AtomicUsize>, std::thread::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            listener.set_nonblocking(false).unwrap();
+            let hits = Arc::new(AtomicUsize::new(0));
+            let hits_ref = Arc::clone(&hits);
+            let handle = std::thread::spawn(move || {
+                for _ in 0..max_requests {
+                    let Ok((mut stream, _)) = listener.accept() else {
+                        break;
+                    };
+                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                    let mut buf = [0u8; 2048];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    if path == "/__shutdown" {
+                        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+                        break;
+                    }
+                    hits_ref.fetch_add(1, Ordering::SeqCst);
+                    let response = handler(path);
+                    let _ = stream.write_all(response.as_bytes());
+                    let _ = stream.flush();
+                }
+            });
+            (port, hits, handle)
+        }
+
+        fn shutdown_server(port: u16) {
+            if let Ok(mut s) = std::net::TcpStream::connect(("127.0.0.1", port)) {
+                let _ = s.write_all(b"GET /__shutdown HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+            }
+        }
+
+        // 1. Same-host redirect to another port + subpath succeeds and pins redirected base.
+        let (target_port, target_hits, target_handle) = spawn_http_server(1, |path| {
+            if path == "/neo/api/health" {
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"status\":\"ok\"}".to_owned()
+            } else {
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_owned()
+            }
+        });
+        let (redir_port, _, redir_handle) = spawn_http_server(1, move |_| {
+            format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{target_port}/neo/api/health\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+        });
+        let base =
+            check_server(&url::Url::parse(&format!("http://127.0.0.1:{redir_port}/")).unwrap())
+                .await
+                .unwrap();
+        assert_eq!(
+            base.as_str(),
+            format!("http://127.0.0.1:{target_port}/neo/")
+        );
+        assert_eq!(target_hits.load(Ordering::SeqCst), 1);
+        redir_handle.join().unwrap();
+        target_handle.join().unwrap();
+
+        // 2. Cross-host intermediate hop bouncing back to original host MUST be rejected
+        //    at hop 1 BEFORE contacting the foreign intermediate host!
+        let (bounce_port, bounce_hits, bounce_handle) = spawn_http_server(2, move |_| {
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"status\":\"ok\"}".to_owned()
+        });
+        let (origin_port, _, origin_handle) = spawn_http_server(1, move |_| {
+            format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://localhost:{bounce_port}/bounce\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+        });
+        let err =
+            check_server(&url::Url::parse(&format!("http://127.0.0.1:{origin_port}/")).unwrap())
+                .await
+                .unwrap_err();
+        assert!(err.contains("另一个主机：localhost"), "{err}");
+        assert_eq!(
+            bounce_hits.load(Ordering::SeqCst),
+            0,
+            "check_server must reject cross-host intermediate hop before sending a request to it"
+        );
+        origin_handle.join().unwrap();
+        shutdown_server(bounce_port);
+        bounce_handle.join().unwrap();
+
+        // 3. Unsupported scheme redirect is rejected.
+        let (ftp_port, _, ftp_handle) = spawn_http_server(1, |_| {
+            "HTTP/1.1 302 Found\r\nLocation: ftp://127.0.0.1:21/api/health\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned()
+        });
+        let err = check_server(&url::Url::parse(&format!("http://127.0.0.1:{ftp_port}/")).unwrap())
+            .await
+            .unwrap_err();
+        assert!(err.contains("不支持的协议"), "{err}");
+        ftp_handle.join().unwrap();
+
+        // 4. Redirect containing userinfo is rejected.
+        let (auth_port, _, auth_handle) = spawn_http_server(1, |_| {
+            "HTTP/1.1 302 Found\r\nLocation: http://user:pass@127.0.0.1:1/api/health\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned()
+        });
+        let err =
+            check_server(&url::Url::parse(&format!("http://127.0.0.1:{auth_port}/")).unwrap())
+                .await
+                .unwrap_err();
+        assert!(err.contains("认证信息"), "{err}");
+        auth_handle.join().unwrap();
+
+        // 5. Redirect loop exceeding MAX_SERVER_REDIRECTS is rejected.
+        let (loop_port, loop_hits, loop_handle) = spawn_http_server(
+            MAX_SERVER_REDIRECTS + 3,
+            |_| {
+                "HTTP/1.1 302 Found\r\nLocation: /api/health\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned()
+            },
+        );
+        let err =
+            check_server(&url::Url::parse(&format!("http://127.0.0.1:{loop_port}/")).unwrap())
+                .await
+                .unwrap_err();
+        assert!(err.contains("重定向次数过多"), "{err}");
+        assert_eq!(loop_hits.load(Ordering::SeqCst), MAX_SERVER_REDIRECTS + 1);
+        shutdown_server(loop_port);
+        loop_handle.join().unwrap();
     }
 
     #[test]
