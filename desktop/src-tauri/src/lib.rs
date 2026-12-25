@@ -844,6 +844,78 @@ mod tests {
         assert_eq!(lyrics::lyrics_now(app.handle().clone()), None);
     }
 
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig {
+            cases: 16,
+            failure_persistence: None,
+            ..proptest::prelude::ProptestConfig::default()
+        })]
+
+        /// Commit 48ed3557: Across arbitrary sequences of lyrics updates and mode switches,
+        /// `switch_mode` ALWAYS clears stored lyrics so a lyrics window opened from the
+        /// picker never displays a track from the closed playing page.
+        #[test]
+        fn switch_mode_always_forgets_arbitrary_lyrics_history(
+            updates_before in proptest::collection::vec(
+                (
+                    proptest::option::of("[a-zA-Z0-9 _-]{0,20}"),
+                    proptest::prelude::any::<bool>(),
+                    proptest::option::of("[a-zA-Z0-9 _-]{1,16}"),
+                    proptest::prelude::any::<bool>(),
+                ),
+                1..=6,
+            ),
+            switches in 1usize..=3usize,
+        ) {
+            use tauri::test::{mock_builder, mock_context, noop_assets};
+
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                let dir = tempfile::tempdir().unwrap();
+                let app = mock_builder()
+                    .manage(Shell {
+                        config_file: dir.path().join("desktop.json"),
+                        config: Mutex::new(DesktopConfig {
+                            mode: Some(Mode::Server),
+                            server_url: Some("https://k.example/".into()),
+                        }),
+                        server: tokio::sync::Mutex::new(None),
+                        transition: tokio::sync::Mutex::new(()),
+                        import_pick: Mutex::new(None),
+                        import_read_barrier: None,
+                        last_error: Mutex::new(None),
+                        windows: AtomicU64::new(0),
+                        web: std::sync::Arc::new(|_| None),
+                    })
+                    .manage(lyrics::Lyrics::default())
+                    .build(mock_context(noop_assets()))
+                    .unwrap();
+
+                for round in 0..switches {
+                    let mut latest = None;
+                    for (current, spoken, title, playing) in &updates_before {
+                        let lines = dto::LyricsLines {
+                            current: current.clone(),
+                            spoken: *spoken,
+                            next: Some(format!("round-{round}")),
+                            title: title.clone(),
+                            playing: *playing,
+                        };
+                        lyrics::lyrics_lines(app.handle().clone(), lines.clone());
+                        latest = Some(lines);
+                    }
+                    proptest::prop_assert_eq!(lyrics::lyrics_now(app.handle().clone()), latest);
+                    switch_mode(app.handle().clone()).await.unwrap();
+                    proptest::prop_assert_eq!(lyrics::lyrics_now(app.handle().clone()), None);
+                }
+                Ok(())
+            })?;
+        }
+    }
+
     #[test]
     fn only_the_bundled_lyrics_window_gets_the_lyrics_capability() {
         let lyrics: serde_json::Value =

@@ -1445,3 +1445,345 @@ async fn requesters_of_active_tasks_are_kept() {
     assert!(scheduler.is_requester(queued.id, 7));
     let _ = release.0.send(());
 }
+
+mod proptest_bugs {
+    use super::*;
+    use proptest::prelude::*;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    fn prop_config(cases: u32) -> ProptestConfig {
+        ProptestConfig {
+            cases,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        }
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum PgFaultKind {
+        ImmediateCommit,
+        ImmediateRollback,
+        DelayedCommit,
+        RollbackWithSeqReuse,
+        ShutdownWhilePending,
+    }
+
+    proptest! {
+        #![proptest_config(prop_config(16))]
+
+        /// Commit 6a0c570d: Dropped `submit` futures MUST still execute their OWN
+        /// original closures (identified by per-closure tokens, never confused with
+        /// a later resubmit), and every distinct active key runs exactly once.
+        #[test]
+        fn dropped_submits_always_execute_their_own_original_closures(
+            // (optional dedupe key index 0..3, drop_caller)
+            batch in prop::collection::vec((prop::option::of(0u8..3u8), any::<bool>()), 1..=5),
+        ) {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                let (_dir, db) = db().await;
+                let scheduler = Scheduler::new(db.clone(), 1, 4);
+                // Hold the scan lane busy while submitting so deduplication applies across
+                // the entire batch before any task finishes.
+                let gate = scheduler.try_scan_slot().unwrap();
+
+                type RunSignal = (Option<u8>, oneshot::Receiver<(usize, i64)>);
+                let mut receivers: Vec<RunSignal> = Vec::new();
+                let mut distinct_keys: BTreeSet<u8> = BTreeSet::new();
+                let mut unkeyed_count = 0usize;
+
+                for (idx, (key_opt, drop_caller)) in batch.iter().enumerate() {
+                    let key_str = key_opt.map(|k| format!("k{k}"));
+                    if let Some(k) = key_opt {
+                        distinct_keys.insert(*k);
+                    } else {
+                        unkeyed_count += 1;
+                    }
+                    let (tx, rx) = oneshot::channel();
+                    let job: Job = Box::new(move |ctx| {
+                        async move {
+                            let _ = tx.send((idx, ctx.task_id));
+                            Ok(Some(json!({"token": idx})))
+                        }
+                        .boxed()
+                    });
+                    let spec = TaskSpec {
+                        kind: "scan",
+                        dedupe_key: key_str,
+                        payload: json!({"idx": idx}),
+                        lane: Lane::Scan,
+                        timeout: None,
+                        queue_limit: None,
+                    };
+                    if *drop_caller {
+                        let fut = scheduler.submit(spec, job);
+                        tokio::pin!(fut);
+                        // Poll once so the detached submit task is spawned, then drop caller.
+                        let _ = futures_util::poll!(fut.as_mut());
+                    } else {
+                        let _ = scheduler.submit(spec, job).await.unwrap();
+                    }
+                    receivers.push((*key_opt, rx));
+                }
+
+                // Wait until all detached submits have inserted their rows, then release the lane.
+                let expected_tasks = distinct_keys.len() + unkeyed_count;
+                eventually(
+                    || async {
+                        tasks::count(&db, None, None).await.unwrap_or(0) as usize >= expected_tasks
+                    },
+                    "all unique submits (including dropped ones) must enqueue",
+                )
+                .await;
+                drop(gate);
+
+                let mut executed_ids: BTreeMap<i64, usize> = BTreeMap::new();
+                let mut ran_for_key: BTreeMap<u8, usize> = BTreeMap::new();
+                for (key_opt, rx) in receivers {
+                    match tokio::time::timeout(Duration::from_secs(30), rx)
+                        .await
+                        .expect("receiver must either report execution or close on dedupe")
+                    {
+                        Ok((idx, task_id)) => {
+                            let prev = executed_ids.insert(task_id, idx);
+                            prop_assert!(prev.is_none(), "task {} ran twice", task_id);
+                            if let Some(k) = key_opt {
+                                *ran_for_key.entry(k).or_default() += 1;
+                            }
+                            let done = wait_for(&scheduler, task_id, "done").await;
+                            let expected_result = format!("{{\"token\":{idx}}}");
+                            prop_assert_eq!(
+                                done.result.as_deref(),
+                                Some(expected_result.as_str())
+                            );
+                        }
+                        Err(_) => {
+                            // Only deduplicated keyed submits may drop their closure.
+                            prop_assert!(
+                                key_opt.is_some(),
+                                "an unkeyed dropped submit's closure was lost"
+                            );
+                        }
+                    }
+                }
+
+                prop_assert_eq!(executed_ids.len(), expected_tasks);
+                for k in distinct_keys {
+                    prop_assert_eq!(
+                        ran_for_key.get(&k).copied().unwrap_or(0),
+                        1,
+                        "key k{} must execute exactly once",
+                        k
+                    );
+                }
+                scheduler.shutdown(Duration::from_secs(5)).await;
+                Ok(())
+            })?;
+        }
+    }
+
+    proptest! {
+        #![proptest_config(prop_config(10))]
+
+        /// Commits 744a3b78, 86da4db9, and 9494baea (PostgreSQL enqueue settlement):
+        /// Across all unknown-commit fault schedules (immediate commit, immediate rollback,
+        /// delayed commit, rollback + sequence ID reuse, shutdown while pending) and optional
+        /// dedupe keys:
+        /// - Committed outcomes settle BEFORE `submit()` returns `Ok(created: true)` and run
+        ///   their original closure exactly once.
+        /// - Aborted / sequence-reused / shutdown-unresolved outcomes return `Err`, drop the
+        ///   original closure BEFORE returning (running it ZERO times even if the tx commits
+        ///   later!), and never adopt another task's reused ID.
+        #[test]
+        fn pg_unknown_enqueue_settlement_preserves_exactly_once_and_guard_invariants(
+            fault in prop_oneof![
+                Just(PgFaultKind::ImmediateCommit),
+                Just(PgFaultKind::ImmediateRollback),
+                Just(PgFaultKind::DelayedCommit),
+                Just(PgFaultKind::RollbackWithSeqReuse),
+                Just(PgFaultKind::ShutdownWhilePending),
+            ],
+            key_opt in prop::option::of("[a-z]{1,6}"),
+            tag in 1u32..10000u32,
+        ) {
+            if !neo_db::testing::on_postgres() {
+                return Ok(());
+            }
+            match fault {
+                PgFaultKind::ImmediateCommit => {
+                    let key_owned = key_opt.map(|k| format!("prop:{k}:{tag}"));
+                    with_enqueue_commit_outcome(true, async move {
+                        let test = neo_db::testing::open().await;
+                        let scheduler = Scheduler::new(test.db.clone(), 1, 4);
+                        let runs = Arc::new(AtomicUsize::new(0));
+                        let submitted = scheduler
+                            .submit(
+                                enqueue_spec(key_owned.as_deref()),
+                                counted_job(runs.clone(), json!({"tag": tag})),
+                            )
+                            .await
+                            .unwrap();
+                        assert!(submitted.created);
+                        let done = wait_for(&scheduler, submitted.id, "done").await;
+                        assert_eq!(runs.load(Ordering::SeqCst), 1);
+                        assert_eq!(
+                            done.result.as_deref(),
+                            Some(format!("{{\"tag\":{tag}}}").as_str())
+                        );
+                        scheduler.shutdown(Duration::from_secs(5)).await;
+                    });
+                }
+                PgFaultKind::ImmediateRollback => {
+                    let key_owned = key_opt.map(|k| format!("prop:{k}:{tag}"));
+                    with_enqueue_commit_outcome(false, async move {
+                        let test = neo_db::testing::open().await;
+                        let scheduler = Scheduler::new(test.db.clone(), 1, 4);
+                        let runs = Arc::new(AtomicUsize::new(0));
+                        let err = scheduler
+                            .submit(
+                                enqueue_spec(key_owned.as_deref()),
+                                counted_job(runs.clone(), json!({"tag": tag})),
+                            )
+                            .await
+                            .unwrap_err();
+                        assert!(matches!(err, SubmitError::Db(sqlx::Error::Io(_))));
+                        scheduler.shutdown(Duration::from_secs(5)).await;
+                        assert_eq!(runs.load(Ordering::SeqCst), 0);
+                        assert_eq!(tasks::count(&test.db, None, None).await.unwrap(), 0);
+                    });
+                }
+                PgFaultKind::DelayedCommit => {
+                    let key_owned = key_opt.map(|k| format!("prop:{k}:{tag}"));
+                    with_pending_enqueue(|held, checked| {
+                        async move {
+                            let test = pending_enqueue_db().await;
+                            let scheduler = Scheduler::new(test.db.clone(), 1, 4);
+                            let runs = Arc::new(AtomicUsize::new(0));
+                            let s2 = scheduler.clone();
+                            let r2 = runs.clone();
+                            let k2 = key_owned.clone();
+                            let handle = tokio::spawn(async move {
+                                s2.submit(
+                                    enqueue_spec(k2.as_deref()),
+                                    counted_job(r2, json!({"tag": tag})),
+                                )
+                                .await
+                            });
+                            let (id, tx) = held.await.unwrap();
+                            tokio::time::timeout(Duration::from_secs(30), checked.notified())
+                                .await
+                                .expect("submit must poll transaction status");
+                            assert!(!handle.is_finished(), "submit must not return before tx settles");
+                            tx.commit().await.unwrap();
+                            let submitted = handle.await.unwrap().unwrap();
+                            assert_eq!(submitted.id, id);
+                            assert!(submitted.created);
+                            let done = wait_for(&scheduler, id, "done").await;
+                            assert_eq!(runs.load(Ordering::SeqCst), 1);
+                            assert_eq!(
+                                done.result.as_deref(),
+                                Some(format!("{{\"tag\":{tag}}}").as_str())
+                            );
+                            scheduler.shutdown(Duration::from_secs(5)).await;
+                        }
+                        .boxed()
+                    });
+                }
+                PgFaultKind::RollbackWithSeqReuse => {
+                    let key_owned = key_opt.map(|k| format!("prop:{k}:{tag}"));
+                    with_pending_enqueue(|held, checked| {
+                        async move {
+                            let test = pending_enqueue_db().await;
+                            let scheduler = Scheduler::new(test.db.clone(), 1, 4);
+                            let old_runs = Arc::new(AtomicUsize::new(0));
+                            let new_runs = Arc::new(AtomicUsize::new(0));
+                            let s2 = scheduler.clone();
+                            let r2 = old_runs.clone();
+                            let k2 = key_owned.clone();
+                            let old_submit = tokio::spawn(async move {
+                                s2.submit(
+                                    enqueue_spec(k2.as_deref()),
+                                    counted_job(r2, json!({"old": tag})),
+                                )
+                                .await
+                            });
+                            let (id, tx) = held.await.unwrap();
+                            tokio::time::timeout(Duration::from_secs(30), checked.notified())
+                                .await
+                                .expect("submit must check pending xid");
+                            tx.rollback().await.unwrap();
+                            // Force PostgreSQL sequence to reuse the exact rolled-back task ID.
+                            let Db::Postgres(pg) = &test.db else { unreachable!() };
+                            sqlx::query("SELECT setval(pg_get_serial_sequence('tasks', 'id'), $1, false)")
+                                .bind(id)
+                                .execute(&pg.write)
+                                .await
+                                .unwrap();
+                            let err = old_submit.await.unwrap().unwrap_err();
+                            assert!(matches!(err, SubmitError::Db(sqlx::Error::Io(_))));
+
+                            let replacement = scheduler
+                                .submit(
+                                    enqueue_spec(key_owned.as_deref()),
+                                    counted_job(new_runs.clone(), json!({"new": tag})),
+                                )
+                                .await
+                                .unwrap();
+                            assert_eq!(replacement.id, id);
+                            let done = wait_for(&scheduler, id, "done").await;
+                            scheduler.shutdown(Duration::from_secs(5)).await;
+                            assert_eq!(old_runs.load(Ordering::SeqCst), 0);
+                            assert_eq!(new_runs.load(Ordering::SeqCst), 1);
+                            assert_eq!(
+                                done.result.as_deref(),
+                                Some(format!("{{\"new\":{tag}}}").as_str())
+                            );
+                        }
+                        .boxed()
+                    });
+                }
+                PgFaultKind::ShutdownWhilePending => {
+                    let key_owned = key_opt.map(|k| format!("prop:{k}:{tag}"));
+                    with_pending_enqueue(|held, checked| {
+                        async move {
+                            let test = pending_enqueue_db().await;
+                            let scheduler = Scheduler::new(test.db.clone(), 1, 4);
+                            let runs = Arc::new(AtomicUsize::new(0));
+                            let s2 = scheduler.clone();
+                            let r2 = runs.clone();
+                            let k2 = key_owned.clone();
+                            let handle = tokio::spawn(async move {
+                                s2.submit(
+                                    enqueue_spec(k2.as_deref()),
+                                    counted_job(r2, json!({"late": tag})),
+                                )
+                                .await
+                            });
+                            let (id, tx) = held.await.unwrap();
+                            tokio::time::timeout(Duration::from_secs(30), checked.notified())
+                                .await
+                                .expect("submit must poll xid before shutdown");
+                            assert!(!handle.is_finished());
+                            scheduler.shutdown(Duration::from_secs(5)).await;
+                            let err = handle.await.unwrap().unwrap_err();
+                            assert!(matches!(err, SubmitError::Db(sqlx::Error::Io(_))));
+                            // Even if the transaction commits AFTER submit returned Err,
+                            // the original closure MUST NEVER run (left to startup recovery).
+                            tx.commit().await.unwrap();
+                            assert_eq!(runs.load(Ordering::SeqCst), 0);
+                            assert_eq!(
+                                scheduler.get(id).await.unwrap().unwrap().state,
+                                "queued"
+                            );
+                        }
+                        .boxed()
+                    });
+                }
+            }
+            // End of test case (proptest! appends Ok(())).
+        }
+    }
+}

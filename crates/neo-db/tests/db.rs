@@ -43,6 +43,92 @@ async fn sqlite_library_is_patched_for_mismatched_wal_page_sizes() {
     db.close().await;
 }
 
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig {
+        cases: 16,
+        failure_persistence: None,
+        ..proptest::prelude::ProptestConfig::default()
+    })]
+
+    /// Commit 85ea8445 (RUSTSEC-2026-0459): Bundled SQLite >= 3.54.0 handles
+    /// WAL mode, checkpoints, and reopens cleanly across all valid SQLite page
+    /// sizes and arbitrary transaction batches.
+    #[test]
+    fn sqlite_wal_survives_arbitrary_page_sizes_and_reopens(
+        page_size in proptest::sample::select(vec![512u32, 1024, 2048, 4096, 8192, 16384, 32768, 65536]),
+        writes in proptest::collection::vec("[a-z0-9]{1,12}", 1..=6),
+        checkpoint_between in proptest::prelude::any::<bool>(),
+    ) {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("wal-prop.sqlite3");
+
+            // Pre-initialize the database with the chosen page size before opening in WAL mode.
+            let opts = sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(&path)
+                .create_if_missing(true);
+            let mut raw = <sqlx::SqliteConnection as sqlx::Connection>::connect_with(&opts)
+                .await
+                .unwrap();
+            let set_page_size = match page_size {
+                512 => "PRAGMA page_size = 512",
+                1024 => "PRAGMA page_size = 1024",
+                2048 => "PRAGMA page_size = 2048",
+                4096 => "PRAGMA page_size = 4096",
+                8192 => "PRAGMA page_size = 8192",
+                16384 => "PRAGMA page_size = 16384",
+                32768 => "PRAGMA page_size = 32768",
+                65536 => "PRAGMA page_size = 65536",
+                _ => unreachable!(),
+            };
+            sqlx::query(set_page_size)
+                .execute(&mut raw)
+                .await
+                .unwrap();
+            sqlx::query("PRAGMA journal_mode = WAL")
+                .execute(&mut raw)
+                .await
+                .unwrap();
+            sqlx::Connection::close(raw).await.unwrap();
+
+            let db = Db::open_sqlite(&path).await.unwrap();
+            let actual_page_size: i64 = sqlx::query_scalar("PRAGMA page_size")
+                .fetch_one(&db.sqlite().unwrap().read)
+                .await
+                .unwrap();
+            proptest::prop_assert_eq!(actual_page_size, i64::from(page_size));
+
+            for (i, label) in writes.iter().enumerate() {
+                let id = format!("r{i}");
+                neo_db::roots::sync(&db, &[(&id, label)]).await.unwrap();
+                if checkpoint_between {
+                    proptest::prop_assert!(db.sqlite().unwrap().checkpoint().await.unwrap());
+                }
+            }
+            db.close().await;
+
+            // Reopen and confirm full integrity + durability of committed rows.
+            let reopened = Db::open_sqlite(&path).await.unwrap();
+            let integrity: String = sqlx::query_scalar("PRAGMA integrity_check")
+                .fetch_one(&reopened.sqlite().unwrap().read)
+                .await
+                .unwrap();
+            proptest::prop_assert_eq!(integrity, "ok");
+            let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM roots")
+                .fetch_one(&reopened.sqlite().unwrap().read)
+                .await
+                .unwrap();
+            proptest::prop_assert_eq!(count, writes.len() as i64);
+            reopened.close().await;
+            Ok(())
+        })?;
+    }
+}
+
 #[tokio::test]
 async fn migrates_empty_database_to_full_schema() {
     let (_dir, db) = open_sqlite().await;

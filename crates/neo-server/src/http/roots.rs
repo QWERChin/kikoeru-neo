@@ -632,3 +632,71 @@ fn publish(
     state.put_root(entry.clone(), Some(storage));
     Ok(entry)
 }
+
+#[cfg(test)]
+mod shutdown_proptests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            cases: 40,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        })]
+
+        /// Commit 7d361fd1: Closing root-edit admission at shutdown immediately rejects
+        /// every subsequent `track_root_change()` with 503 NotReady, while `wait()`
+        /// blocks until every edit admitted prior to closure finishes.
+        #[test]
+        fn close_root_edits_rejects_new_edits_and_waits_for_all_admitted_tokens(
+            admitted_before in 0usize..=8usize,
+            rejected_after in 1usize..=8usize,
+        ) {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                let dir = tempfile::tempdir().unwrap();
+                let db = neo_db::Db::open_sqlite(&dir.path().join("neo.sqlite3"))
+                    .await
+                    .unwrap();
+                let state = AppState::new(
+                    db.clone(),
+                    crate::token::Tokens::new(b"test signing key, 32 bytes long!"),
+                    vec![],
+                );
+
+                let mut tokens = Vec::with_capacity(admitted_before);
+                for _ in 0..admitted_before {
+                    tokens.push(state.track_root_change().unwrap());
+                }
+
+                let tracker = state.close_root_edits();
+
+                // Every edit arriving after closure is rejected with 503 Service Unavailable.
+                for _ in 0..rejected_after {
+                    let err = state.track_root_change().unwrap_err();
+                    prop_assert_eq!(err.status, StatusCode::SERVICE_UNAVAILABLE);
+                    prop_assert_eq!(err.code, ErrorCode::NotReady);
+                }
+
+                // Wait cannot resolve while any pre-close token is still alive.
+                let mut wait_fut = std::pin::pin!(tracker.wait());
+                if !tokens.is_empty() {
+                    prop_assert!(futures_util::poll!(wait_fut.as_mut()).is_pending());
+                    while tokens.len() > 1 {
+                        tokens.pop();
+                        prop_assert!(futures_util::poll!(wait_fut.as_mut()).is_pending());
+                    }
+                    tokens.pop();
+                }
+                // Once all pre-close tokens are dropped, wait completes immediately.
+                wait_fut.await;
+                db.close().await;
+                Ok(())
+            })?;
+        }
+    }
+}

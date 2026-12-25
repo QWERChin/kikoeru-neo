@@ -31,6 +31,7 @@ axum.workspace = true
 neo-db = { workspace = true, features = ["postgres", "testing"] }
 openlist-client.workspace = true
 percent-encoding = "2"
+proptest.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "test-util"] }
 webdav-client.workspace = true
