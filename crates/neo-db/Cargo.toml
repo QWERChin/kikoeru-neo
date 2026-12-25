@@ -21,6 +21,7 @@ tempfile = { workspace = true, optional = true }
 # Its own tests use the testing module, on PostgreSQL too.
 neo-db = { path = ".", features = ["postgres", "testing"] }
 # The PostgreSQL tests open their throwaway databases directly.
+proptest.workspace = true
 sqlx = { workspace = true, features = ["postgres"] }
 serde_json.workspace = true
 tempfile.workspace = true

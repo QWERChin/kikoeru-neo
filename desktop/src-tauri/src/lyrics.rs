@@ -127,3 +127,177 @@ pub fn lyrics_lock(app: AppHandle, locked: bool) -> Result<(), String> {
 pub fn lyrics_control(app: AppHandle, action: MediaControl) {
     crate::tray::control(&app, action);
 }
+
+#[cfg(test)]
+mod proptest_bugs {
+    use super::*;
+    use proptest::prelude::*;
+    use std::{
+        sync::{
+            Arc, Barrier,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
+    use tauri::test::{mock_builder, mock_context, noop_assets};
+
+    fn prop_config(cases: u32) -> ProptestConfig {
+        ProptestConfig {
+            cases,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        }
+    }
+
+    fn lines_strategy() -> impl Strategy<Value = LyricsLines> {
+        (
+            prop::option::of("[a-zA-Z0-9 _-]{0,24}"),
+            any::<bool>(),
+            prop::option::of("[a-zA-Z0-9 _-]{0,24}"),
+            prop::option::of("[a-zA-Z0-9 _-]{1,20}"),
+            any::<bool>(),
+        )
+            .prop_map(|(current, spoken, next, title, playing)| LyricsLines {
+                current,
+                spoken,
+                next,
+                title,
+                playing,
+            })
+    }
+
+    #[derive(Debug, Clone)]
+    enum LinesOp {
+        Set(LyricsLines),
+        Forget,
+    }
+
+    /// Commit 48ed3557: Structural regression guards for OS event-loop invariants
+    /// that cannot be directly exercised in Tauri's headless mock runtime
+    /// (Windows WebView2 deadlock on synchronous command/event-loop creation, and
+    /// macOS Dock Reopen when only the lyrics window is visible).
+    #[test]
+    fn os_event_loop_deadlock_and_macos_reopen_invariants() {
+        let lyrics_src = include_str!("lyrics.rs");
+        assert!(
+            lyrics_src.contains("pub async fn lyrics_toggle("),
+            "lyrics_toggle must stay async to prevent Windows WebView2 deadlock (commit 48ed3557)"
+        );
+
+        let tray_src = include_str!("tray.rs");
+        let lyrics_arm = tray_src
+            .split("\"lyrics\" =>")
+            .nth(1)
+            .and_then(|rest| rest.split("\"unlock-lyrics\"").next())
+            .expect("tray must handle the lyrics menu item");
+        assert!(
+            lyrics_arm.contains("tauri::async_runtime::spawn"),
+            "tray lyrics handler must spawn off the event loop (commit 48ed3557)"
+        );
+
+        let lib_src = include_str!("lib.rs");
+        assert!(
+            lib_src.contains("tauri::RunEvent::Reopen { .. }"),
+            "macOS Reopen must not gate on has_visible_windows: false (commit 48ed3557)"
+        );
+        assert!(
+            !lib_src.contains("has_visible_windows: false"),
+            "macOS Reopen must show main window even while lyrics window is visible (commit 48ed3557)"
+        );
+    }
+
+    proptest! {
+        #![proptest_config(prop_config(32))]
+
+        /// Commit 48ed3557: Arbitrary sequences of `lyrics_lines` updates and `forget`
+        /// transitions always keep `lyrics_now` synchronized with the latest playing
+        /// state and strictly clear it to `None` whenever the playing page is forgotten.
+        #[test]
+        fn lyrics_lines_and_forget_track_exact_state_across_arbitrary_sequences(
+            ops in prop::collection::vec(
+                prop_oneof![
+                    lines_strategy().prop_map(LinesOp::Set),
+                    Just(LinesOp::Forget),
+                ],
+                1..=16,
+            ),
+        ) {
+            let app = mock_builder()
+                .manage(Lyrics::default())
+                .build(mock_context(noop_assets()))
+                .unwrap();
+            prop_assert_eq!(lyrics_now(app.handle().clone()), None);
+            for op in ops {
+                let expected = match op {
+                    LinesOp::Set(lines) => {
+                        lyrics_lines(app.handle().clone(), lines.clone());
+                        Some(lines)
+                    }
+                    LinesOp::Forget => {
+                        forget(app.handle());
+                        None
+                    }
+                };
+                prop_assert_eq!(lyrics_now(app.handle().clone()), expected);
+            }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(prop_config(12))]
+
+        /// Commit 0a857ed8: `toggle()` serializes lookup + window action under
+        /// `Lyrics::toggling` so concurrent async toggles cannot race and spawn
+        /// duplicate orphan lyrics windows.
+        #[test]
+        fn concurrent_toggles_block_on_toggling_mutex_before_touching_windows(
+            waiters in 1usize..=4usize,
+        ) {
+            let app = mock_builder()
+                .manage(Lyrics::default())
+                .build(mock_context(noop_assets()))
+                .unwrap();
+            // Pre-create a mock lyrics window so the first toggle destroys it without
+            // hitting Tauri mock runtime's missing-monitor panic in `primary_monitor()`.
+            WebviewWindowBuilder::new(app.handle(), LABEL, WebviewUrl::App(PAGE.into()))
+                .build()
+                .unwrap();
+
+            let completed = Arc::new(AtomicUsize::new(0));
+            let entered = Arc::new(Barrier::new(waiters + 1));
+            let mut handles = Vec::with_capacity(waiters);
+
+            {
+                let lyrics = app.state::<Lyrics>();
+                let _guard = lyrics.toggling.lock().unwrap();
+                for _ in 0..waiters {
+                    let handle = app.handle().clone();
+                    let completed = Arc::clone(&completed);
+                    let entered = Arc::clone(&entered);
+                    handles.push(std::thread::spawn(move || {
+                        entered.wait();
+                        // Subsequent waiters may enter `open()` once the first destroys the
+                        // mock window; Tauri's mock runtime panics in `primary_monitor()`.
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            let _ = toggle(&handle);
+                        }));
+                        completed.fetch_add(1, Ordering::SeqCst);
+                    }));
+                }
+                entered.wait();
+                // While `toggling` is held, NO concurrent toggle may complete.
+                std::thread::sleep(Duration::from_millis(25));
+                prop_assert_eq!(
+                    completed.load(Ordering::SeqCst),
+                    0,
+                    "concurrent toggle bypassed Lyrics::toggling mutex"
+                );
+            }
+
+            for h in handles {
+                h.join().unwrap();
+            }
+            prop_assert_eq!(completed.load(Ordering::SeqCst), waiters);
+        }
+    }
+}
