@@ -224,21 +224,9 @@ pub async fn prepare(
             .scheduler()
             .submit(spec, transcode_job(state.clone(), id, key.digest(), output))
             .await
-            .map_err(|error| match error {
-                SubmitError::QueueFull => HttpError::new(
-                    StatusCode::TOO_MANY_REQUESTS,
-                    ErrorCode::QueueFull,
-                    "转码队列已满，请稍后再试",
-                ),
-                SubmitError::Db(error) => HttpError::from(error),
-            })?;
+            .map_err(|error| submit_error(error, "转码队列已满，请稍后再试"))?;
         state.scheduler().add_requester(submitted.id, user.id);
-        let task_id = submitted.id.try_into().map_err(HttpError::internal)?;
-        Ok((
-            StatusCode::ACCEPTED,
-            Json(PrepareResponse::Processing { task_id }),
-        )
-            .into_response())
+        processing(submitted.id)
     })
     .await
 }
@@ -297,6 +285,49 @@ pub async fn playable(
         Ok(Response::from_parts(parts, Body::from_stream(body)))
     })
     .await
+}
+
+pub(super) fn processing(task_id: i64) -> Result<Response, HttpError> {
+    let task_id = task_id.try_into().map_err(HttpError::internal)?;
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(PrepareResponse::Processing { task_id }),
+    )
+        .into_response())
+}
+
+pub(super) fn submit_error(error: SubmitError, queue_full: &str) -> HttpError {
+    match error {
+        SubmitError::QueueFull => HttpError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            ErrorCode::QueueFull,
+            queue_full,
+        ),
+        SubmitError::Db(error) => HttpError::from(error),
+    }
+}
+
+pub(super) fn duration_hint(track: &TrackFile) -> Option<i64> {
+    parse_probe(track)
+        .and_then(|p| p.duration_ms)
+        .or(track.duration_ms)
+}
+
+pub(super) fn media_job_error(
+    track_id: i64,
+    verb: &str,
+    log_label: &str,
+    error: MediaError,
+) -> JobError {
+    match error {
+        MediaError::InsufficientStorage => JobError("服务器磁盘空间不足".to_owned()),
+        MediaError::SourceChanged => JobError(format!("源文件在{verb}期间变了，请重试")),
+        MediaError::Cancelled => JobError("已取消".to_owned()),
+        other => {
+            tracing::warn!(track = track_id, error = %other, "{log_label} failed");
+            JobError(format!("{verb}失败"))
+        }
+    }
 }
 
 fn ready(url: String, mime_type: &str) -> Response {
@@ -772,9 +803,7 @@ pub fn transcode_job(state: AppState, track_id: i64, expected_key: String, outpu
                     },
                     () = ctx.cancel.cancelled() => return Err(fail("已取消")),
                 };
-                let duration_ms = parse_probe(&track)
-                    .and_then(|p| p.duration_ms)
-                    .or(track.duration_ms);
+                let duration_ms = duration_hint(&track);
                 let restat = restat(&state, &track);
                 let published = match output {
                     Output::Aac => {
@@ -797,15 +826,7 @@ pub fn transcode_job(state: AppState, track_id: i64, expected_key: String, outpu
                         transcode_hls(&media.cache, job, ctx.progress(), &ctx.cancel, restat).await
                     }
                 };
-                published.map_err(|error| match error {
-                    MediaError::InsufficientStorage => fail("服务器磁盘空间不足"),
-                    MediaError::SourceChanged => fail("源文件在转码期间变了，请重试"),
-                    MediaError::Cancelled => fail("已取消"),
-                    other => {
-                        tracing::warn!(track = track_id, error = %other, "transcode failed");
-                        fail("转码失败")
-                    }
-                })?
+                published.map_err(|error| media_job_error(track_id, "转码", "transcode", error))?
             };
             // The analysis reads this output instead of downloading a
             // remote file again.

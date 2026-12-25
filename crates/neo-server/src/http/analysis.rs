@@ -11,13 +11,13 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use futures_util::FutureExt;
-use neo_core::dto::{Decibels, ErrorCode, Loudness, PrepareResponse, UserSettings};
+use neo_core::dto::{Decibels, ErrorCode, Loudness, UserSettings};
 use neo_db::{
     analysis::{self, StoredLoudness},
     media::{self, TrackFile},
     now_ms, settings, tasks,
 };
-use neo_media::{AAC_PARAMS, AnalysisJob, CachedFile, Input, MediaError, WAVEFORM_PARAMS, analyze};
+use neo_media::{AAC_PARAMS, AnalysisJob, CachedFile, Input, WAVEFORM_PARAMS, analyze};
 use serde_json::json;
 
 use super::{
@@ -25,12 +25,12 @@ use super::{
     extract::{ApiJson, ApiPath, CurrentUser},
     media::{name_root, named},
     playback::{
-        Opened, Readable, cache_key, media_error, missing, open_source, parse_probe, readable,
-        restat, space_failed, step_failed,
+        Opened, Readable, cache_key, duration_hint, media_error, media_job_error, missing,
+        open_source, processing, readable, restat, space_failed, step_failed, submit_error,
     },
     web::etag_matches,
 };
-use crate::tasks::{Job, JobError, Lane, SubmitError, TaskSpec};
+use crate::tasks::{Job, JobError, Lane, TaskSpec};
 
 const KIND: &str = "analysis";
 /// The only kind of track that is analysed.
@@ -228,25 +228,9 @@ async fn queue(
         .scheduler()
         .submit(spec(track.id, media), job(state.clone(), track.id))
         .await
-        .map_err(|error| match error {
-            SubmitError::QueueFull => HttpError::new(
-                StatusCode::TOO_MANY_REQUESTS,
-                ErrorCode::QueueFull,
-                "分析队列已满，请稍后再试",
-            ),
-            SubmitError::Db(error) => HttpError::from(error),
-        })?;
+        .map_err(|error| submit_error(error, "分析队列已满，请稍后再试"))?;
     state.scheduler().add_requester(submitted.id, user_id);
     processing(submitted.id)
-}
-
-fn processing(task_id: i64) -> Result<Response, HttpError> {
-    let task_id = task_id.try_into().map_err(HttpError::internal)?;
-    Ok((
-        StatusCode::ACCEPTED,
-        Json(PrepareResponse::Processing { task_id }),
-    )
-        .into_response())
 }
 
 /// The published AAC transcode of a remote file. It has the same sound,
@@ -370,9 +354,7 @@ pub fn job(state: AppState, track_id: i64) -> Job {
             drop(cached);
             let source = source(&state, &track, &opened, queued, task, &ctx.cancel).await?;
             let input = source.input();
-            let duration_ms = parse_probe(&track)
-                .and_then(|p| p.duration_ms)
-                .or(track.duration_ms);
+            let duration_ms = duration_hint(&track);
             let job = AnalysisJob {
                 input: &input,
                 key: &key,
@@ -387,15 +369,7 @@ pub fn job(state: AppState, track_id: i64) -> Job {
                 restat(&state, &track),
             )
             .await
-            .map_err(|error| match error {
-                MediaError::InsufficientStorage => fail("服务器磁盘空间不足"),
-                MediaError::SourceChanged => fail("源文件在分析期间变了，请重试"),
-                MediaError::Cancelled => fail("已取消"),
-                other => {
-                    tracing::warn!(track = track_id, error = %other, "analysis failed");
-                    fail("分析失败")
-                }
-            })?;
+            .map_err(|error| media_job_error(track_id, "分析", "analysis", error))?;
             let stored = StoredLoudness {
                 integrated_lufs: loudness.integrated_lufs,
                 true_peak_dbtp: loudness.true_peak_dbtp,

@@ -318,12 +318,8 @@ fn same_location(current: &RootSettings, new: &StoredSettings) -> bool {
                 username,
                 ..
             },
-        ) => {
-            library::parse_http_url(old_url) == library::parse_http_url(url)
-                && old_base == base_path
-                && old_user == username
-        }
-        (
+        )
+        | (
             RootSettings::WebDav {
                 url: old_url,
                 base_path: old_base,
