@@ -59,6 +59,12 @@ impl Storage for LocalStorage {
         self.blocking(move |s| s.list_blocking(&dir)).await
     }
 
+    #[cfg(unix)]
+    async fn walk_partial(&self, dir: &RawPath) -> Result<PartialWalk, StorageError> {
+        let dir = dir.clone();
+        self.blocking(move |s| s.walk_partial_blocking(&dir)).await
+    }
+
     async fn stat(&self, path: &RawPath) -> Result<Entry, StorageError> {
         let path = path.clone();
         self.blocking(move |s| s.stat_blocking(&path)).await

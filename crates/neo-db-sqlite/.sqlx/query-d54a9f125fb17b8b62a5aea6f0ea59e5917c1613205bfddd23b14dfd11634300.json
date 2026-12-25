@@ -1,15 +1,15 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT c.id AS \"id!\", c.name, COUNT(*) AS \"work_count!: i64\"\n           FROM circles c JOIN works w ON w.circle_id = c.id AND w.missing_at IS NULL\n           GROUP BY c.id ORDER BY c.name, c.id",
+  "query": "SELECT v.id AS \"id!\", v.name, wv.work_count AS \"work_count!: i64\"\n           FROM (\n               SELECT va_id, COUNT(*) AS work_count\n               FROM work_vas\n               WHERE work_id NOT IN (SELECT id FROM works WHERE missing_at IS NOT NULL)\n               GROUP BY va_id\n           ) wv\n           JOIN vas v ON v.id = wv.va_id\n           ORDER BY v.name, v.id",
   "describe": {
     "columns": [
       {
         "name": "id!",
         "ordinal": 0,
-        "type_info": "Integer",
+        "type_info": "Text",
         "origin": {
           "Table": {
-            "table": "circles",
+            "table": "vas",
             "name": "id"
           }
         }
@@ -20,7 +20,7 @@
         "type_info": "Text",
         "origin": {
           "Table": {
-            "table": "circles",
+            "table": "vas",
             "name": "name"
           }
         }
@@ -36,10 +36,10 @@
       "Right": 0
     },
     "nullable": [
-      false,
+      true,
       false,
       false
     ]
   },
-  "hash": "4082d7cd6c4fe1ce466b7c9c276b46a09e9933d32a206f828167e239e4e3f793"
+  "hash": "d54a9f125fb17b8b62a5aea6f0ea59e5917c1613205bfddd23b14dfd11634300"
 }

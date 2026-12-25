@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id AS \"id!: i64\", kind, dedupe_key, state, payload, result, progress, message,\n                  created_at, updated_at\n           FROM tasks WHERE state = COALESCE($1, state) AND kind <> COALESCE($2, '')\n           ORDER BY created_at DESC, id DESC LIMIT $3 OFFSET $4",
+  "query": "SELECT id AS \"id!: i64\", kind, dedupe_key, state, payload, result, progress, message,\n                          created_at, updated_at\n                   FROM tasks WHERE state = $1 AND kind <> COALESCE($2, '')\n                   ORDER BY created_at DESC, id DESC LIMIT $3 OFFSET $4",
   "describe": {
     "columns": [
       {
@@ -135,5 +135,5 @@
       false
     ]
   },
-  "hash": "dce66496db0fbf5014ca873884ef89ff801677078f77e9abab756654434d1c9e"
+  "hash": "baf765fd097a5c5552e3770eff58a3c10ccfdc03ccd8f1d162537b0578017ef0"
 }

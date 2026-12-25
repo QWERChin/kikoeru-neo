@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT COUNT(*) AS \"n!: i64\" FROM tasks\n           WHERE state = COALESCE($1, state) AND kind <> COALESCE($2, '')",
+  "query": "SELECT COUNT(*) AS \"n!: i64\" FROM favorites WHERE user_id = $1",
   "describe": {
     "columns": [
       {
@@ -11,11 +11,11 @@
       }
     ],
     "parameters": {
-      "Right": 2
+      "Right": 1
     },
     "nullable": [
       false
     ]
   },
-  "hash": "be54f1ccf80372749b62f55bfd446a893cd10112d59a03eb0e5a6850c256b60b"
+  "hash": "2c4ee5f863377397dfd05253f1ef368c2c82623ffe3dfe5351bf66ed0e718e4b"
 }

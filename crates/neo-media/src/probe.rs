@@ -126,20 +126,58 @@ pub(crate) async fn read_tail<R: AsyncRead + Unpin>(
     reader: &mut R,
     limit: usize,
 ) -> std::io::Result<Vec<u8>> {
-    let mut kept = std::collections::VecDeque::with_capacity(limit);
+    if limit == 0 {
+        let mut chunk = [0u8; 8192];
+        while reader.read(&mut chunk).await? != 0 {}
+        return Ok(Vec::new());
+    }
+    let mut ring = Vec::with_capacity(limit);
+    let mut pos = 0usize;
+    let mut wrapped = false;
     let mut chunk = [0u8; 8192];
     loop {
         let n = reader.read(&mut chunk).await?;
         if n == 0 {
-            return Ok(kept.into());
+            break;
         }
-        for &byte in &chunk[..n] {
-            if kept.len() == limit {
-                kept.pop_front();
+        let data = &chunk[..n];
+        if data.len() >= limit {
+            ring.clear();
+            ring.extend_from_slice(&data[data.len() - limit..]);
+            pos = 0;
+            wrapped = true;
+            continue;
+        }
+        if !wrapped {
+            let room = limit - ring.len();
+            if data.len() <= room {
+                ring.extend_from_slice(data);
+            } else {
+                ring.extend_from_slice(&data[..room]);
+                let rest = &data[room..];
+                ring[..rest.len()].copy_from_slice(rest);
+                pos = rest.len();
+                wrapped = true;
             }
-            kept.push_back(byte);
+        } else {
+            let first = (limit - pos).min(data.len());
+            ring[pos..pos + first].copy_from_slice(&data[..first]);
+            let rest = &data[first..];
+            if !rest.is_empty() {
+                ring[..rest.len()].copy_from_slice(rest);
+                pos = rest.len();
+            } else {
+                pos += first;
+                if pos == limit {
+                    pos = 0;
+                }
+            }
         }
     }
+    if wrapped && pos != 0 {
+        ring.rotate_left(pos);
+    }
+    Ok(ring)
 }
 
 /// The last 2 KiB of a process's stderr, on one line, with anything that

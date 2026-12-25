@@ -364,10 +364,18 @@ API 里的 `Progress` 按这张表算：`finished` 就是 `finished_at` 非空�
 
 刷新页面后，播放器从 `play_progress` 恢复同一个分组。分组就是轨道所在的目录，所以只要轨道能定位，前端就用这条轨道的目录作为分组，导入的旧进度 `group_path` 为空时也一样。轨道定位不了时不恢复，也不自动标记播完。作品详情页的“标记为听过”按钮走同一个接口，带 `manual=true` 作为手动修正，不要求当前轨道是分组最后一轨。
 
+## 索引
+
+除主键、唯一约束和上文列出的基础索引外，迁移 `0016_perf_indexes.sql` 在 SQLite 和 PostgreSQL 两边成对建立查询和扫描索引，保持完全一致的索引名、列顺序和部分索引结构，由 `pg_schema` 测试校验：
+
+- **作品分页、筛选与聚合**：`works` 上按 `missing_at IS NULL` 建立部分索引覆盖按入库时间、发售日、评分、社团分页，以及 `missing_at IS NOT NULL`、待抓元数据和待补封面的部分索引。`work_locations (root_id, missing_at, work_id)`、`work_tags (tag_id, work_id)`、`work_vas (va_id, work_id)` 和 `tag_aliases (tag_id)` 服务于按媒体库、标签、声优筛选和聚合计数。
+- **轨道排序与扫描去重**：`tracks (work_id, sort_key, id) WHERE duplicate_of IS NULL` 服务于详情页自然排序，`tracks (duplicate_of) WHERE duplicate_of IS NOT NULL` 和 `import_pending (work_id) WHERE state = 'pending'` 让扫描只对多位置、有重复链接或有待匹配导入进度的作品执行对账。
+- **用户视图与后台任务**：`favorites`、`play_progress`、`reviews` 上按用户和时间建立索引，`play_progress (track_id) WHERE track_id IS NOT NULL` 服务于去重后的进度迁移。`tasks` 上按状态、类型和创建时间建立索引，避免任务列表、入队计数和清理全表扫描。
+
 ## SQLite 设置
 
 - 新库放在本地磁盘的数据目录里，用 WAL 日志模式。数据库不放在网络文件系统上。
-- 每个连接打开 `foreign_keys`，`busy_timeout` 设为 5 秒。
+- 每个连接打开 `foreign_keys`，`busy_timeout` 设为 5 秒，`cache_size` 设为 `-8192`（8 MiB），`temp_store` 设为 `MEMORY`。
 - 一个只有 1 个连接的写连接池，所有写事务都经过同一个入口。另一个 4 个连接的只读池给查询用。
 - 写事务要短。扫描按批次提交，网络请求和 ffmpeg 运行期间不持有写事务。
 - `SQLITE_BUSY` 只对完整、可以安全重复的事务重试，最多 3 次，每次多等 50 毫秒。`busy_timeout` 和单一写连接之外仍然会遇到它：别的进程（比如 `user` 命令）持锁超过 5 秒，或者一个事务先读、别的进程随后写入，这个事务再写时会立刻得到 `SQLITE_BUSY_SNAPSHOT`。重试由 `neo_core::db::retry_busy` 负责，每次调用必须是一个从头到尾的事务，并且对数据库以外没有副作用。目前任务表、播放进度和评分短评的写入走这个入口。

@@ -172,7 +172,7 @@ async fn refuses_a_source_at_another_schema_version() {
     let (to_path, to) = sqlite(dir.path(), "to.sqlite3");
     library(&from_path).await;
     let db = Db::open_sqlite(&from_path).await.unwrap();
-    sqlx::query("DELETE FROM _sqlx_migrations WHERE version = 15")
+    sqlx::query("DELETE FROM _sqlx_migrations WHERE version = 16")
         .execute(&db.sqlite().unwrap().write)
         .await
         .unwrap();
@@ -184,8 +184,8 @@ async fn refuses_a_source_at_another_schema_version() {
         matches!(
             err,
             CopyError::Version {
-                found: Some(14),
-                expected: 15,
+                found: Some(15),
+                expected: 16,
                 ..
             }
         ),

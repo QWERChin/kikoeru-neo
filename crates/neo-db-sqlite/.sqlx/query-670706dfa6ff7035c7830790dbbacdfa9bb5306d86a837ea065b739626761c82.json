@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT work_id AS \"work_id!: i64\" FROM (\n               SELECT work_id FROM work_locations GROUP BY work_id HAVING COUNT(*) > 1\n               UNION\n               SELECT work_id FROM tracks WHERE duplicate_of IS NOT NULL\n           ) AS d",
+  "describe": {
+    "columns": [
+      {
+        "name": "work_id!: i64",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "tracks",
+            "name": "work_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "670706dfa6ff7035c7830790dbbacdfa9bb5306d86a837ea065b739626761c82"
+}

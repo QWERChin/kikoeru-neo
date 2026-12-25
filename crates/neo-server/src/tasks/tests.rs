@@ -203,3 +203,131 @@ async fn a_cancel_whose_write_fails_leaves_no_mark() {
     assert!(scheduler.cancel_unregistered(queued).await.is_err());
     assert!(scheduler.registry().early.is_empty());
 }
+
+#[tokio::test]
+async fn light_worker_panic_releases_slot_and_drains_remaining_tasks() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open_sqlite(&dir.path().join("neo.sqlite3"))
+        .await
+        .unwrap();
+    let scheduler = Scheduler::new(db.clone(), 1, 1);
+    let (started, started_rx) = tokio::sync::oneshot::channel();
+    let (release, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let panicking: Job = Box::new(move |_| {
+        async move {
+            let _ = started.send(());
+            let _ = release_rx.await;
+            panic!("simulated light worker panic");
+        }
+        .boxed()
+    });
+    let spec = || super::TaskSpec {
+        kind: "probe",
+        dedupe_key: None,
+        payload: serde_json::json!({}),
+        lane: Lane::Light,
+        timeout: None,
+        queue_limit: None,
+    };
+    let first = scheduler.submit(spec(), panicking).await.unwrap();
+    started_rx.await.unwrap();
+    let queued = scheduler
+        .submit(spec(), Box::new(|_| async { Ok(None) }.boxed()))
+        .await
+        .unwrap();
+    let _ = release.send(());
+
+    // The replacement worker must drain `queued` and clean up `first`'s entry.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while scheduler.get(queued.id).await.unwrap().unwrap().state != "done" {
+        assert!(std::time::Instant::now() < deadline, "queued task ran");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let after = scheduler
+        .submit(spec(), Box::new(|_| async { Ok(None) }.boxed()))
+        .await
+        .unwrap();
+    while scheduler.get(after.id).await.unwrap().unwrap().state != "done" {
+        assert!(std::time::Instant::now() < deadline, "later task ran");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    eventually(
+        || {
+            scheduler.registry().tasks.is_empty()
+                && !scheduler.registry().tasks.contains_key(&first.id)
+        },
+        "panicked task removed from registry",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn begin_shutdown_drains_light_queue_for_raced_and_subsequent_cancels() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open_sqlite(&dir.path().join("neo.sqlite3"))
+        .await
+        .unwrap();
+    let scheduler = Scheduler::new(db.clone(), 1, 1);
+    let (started, started_rx) = tokio::sync::oneshot::channel();
+    let spec = || super::TaskSpec {
+        kind: "probe",
+        dedupe_key: None,
+        payload: serde_json::json!({}),
+        lane: Lane::Light,
+        timeout: None,
+        queue_limit: None,
+    };
+    let running = scheduler
+        .submit(spec(), until_cancelled(started))
+        .await
+        .unwrap();
+    started_rx.await.unwrap();
+
+    // Two light tasks waiting behind the single running worker.
+    let raced = scheduler
+        .submit(spec(), Box::new(|_| async { Ok(None) }.boxed()))
+        .await
+        .unwrap();
+    let drained = scheduler
+        .submit(spec(), Box::new(|_| async { Ok(None) }.boxed()))
+        .await
+        .unwrap();
+
+    // Simulate a caller marking `raced` cancelled right before `begin_shutdown`
+    // drains `LightQueue`.
+    scheduler
+        .registry()
+        .tasks
+        .get_mut(&raced.id)
+        .unwrap()
+        .by_caller = true;
+    scheduler.begin_shutdown();
+
+    // `drained` had no caller cancel, so it must be removed from `registry`
+    // and remain cancellable via the queued-row DB path.
+    assert!(!scheduler.registry().tasks.contains_key(&drained.id));
+    assert!(scheduler.cancel(drained.id).await.unwrap());
+    assert_eq!(
+        scheduler.get(drained.id).await.unwrap().unwrap().state,
+        "cancelled"
+    );
+
+    // `raced` must transition to `cancelled` rather than staying `queued`.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while scheduler.get(raced.id).await.unwrap().unwrap().state != "cancelled" {
+        assert!(std::time::Instant::now() < deadline, "raced task cancelled");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    while scheduler.get(running.id).await.unwrap().unwrap().state != "interrupted" {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "running task interrupted"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    eventually(
+        || scheduler.registry().tasks.is_empty(),
+        "registry drained after shutdown",
+    )
+    .await;
+}

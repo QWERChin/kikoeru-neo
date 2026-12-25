@@ -48,17 +48,31 @@ pub async fn discover(
         observer.progress(Stage::Discover, listed, listed + queue.len() as u64);
         let mut subdirs = Vec::new();
         for entry in entries {
-            let path = dir.join(&entry.name).map_err(|e| {
-                Failure::Storage(StorageError::Upstream(format!("bad name in listing: {e}")))
-            })?;
-            let display = names::display_text(path.as_bytes());
             match entry.kind {
-                EntryKind::Dir if !seen.insert(path.as_bytes().to_vec()) => {
-                    summary.log(format!("listed twice, kept the first: {display}"));
+                EntryKind::File | EntryKind::Other => continue,
+                EntryKind::Symlink => {
+                    let path = dir.join(&entry.name).map_err(|e| {
+                        Failure::Storage(StorageError::Upstream(format!(
+                            "bad name in listing: {e}"
+                        )))
+                    })?;
+                    let display = names::display_text(path.as_bytes());
+                    summary.log(format!("skipped symlink: {display}"));
                 }
                 EntryKind::Dir => {
+                    let path = dir.join(&entry.name).map_err(|e| {
+                        Failure::Storage(StorageError::Upstream(format!(
+                            "bad name in listing: {e}"
+                        )))
+                    })?;
+                    if !seen.insert(path.as_bytes().to_vec()) {
+                        let display = names::display_text(path.as_bytes());
+                        summary.log(format!("listed twice, kept the first: {display}"));
+                        continue;
+                    }
                     let name = names::display_text(&entry.name);
                     if let Some(code) = names::work_code(&name) {
+                        let display = names::display_text(path.as_bytes());
                         found.push(Found {
                             rel_path: path,
                             display,
@@ -67,11 +81,10 @@ pub async fn discover(
                     } else if depth + 1 < MAX_DEPTH {
                         subdirs.push((path, depth + 1));
                     } else {
+                        let display = names::display_text(path.as_bytes());
                         summary.log(format!("not searched, too deep: {display}"));
                     }
                 }
-                EntryKind::Symlink => summary.log(format!("skipped symlink: {display}")),
-                EntryKind::File | EntryKind::Other => {}
             }
         }
         queue.extend(subdirs.into_iter().rev());
