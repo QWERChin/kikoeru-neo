@@ -100,6 +100,11 @@ pub async fn subtitle(
         let file = media::track_file(state.db(), subtitle_id)
             .await?
             .ok_or_else(HttpError::not_found)?;
+        if file.root_id == track.root_id && file.source_version != track.source_version {
+            return Err(storage_error(StorageError::Unavailable(
+                "the library location changed".to_owned(),
+            )));
+        }
         let format = file
             .display_path
             .rsplit_once('.')
@@ -251,8 +256,26 @@ pub(crate) fn root_path(track: &TrackFile) -> Result<RawPath, HttpError> {
     Ok(location.join_path(&rel))
 }
 
+/// Resolves `root_id`'s storage backend under `lock_root_changes()` after
+/// verifying `source_version` still matches the track row, so a concurrent
+/// root relocation cannot pair an old DB row/probe with the new root storage.
+pub(crate) async fn checked_storage(
+    state: &AppState,
+    root_id: &str,
+    source_version: i64,
+) -> Result<Arc<dyn Storage>, HttpError> {
+    let _changes = state.lock_root_changes().await;
+    if media::source_version(state.db(), root_id).await? != Some(source_version) {
+        return Err(storage_error(StorageError::Unavailable(
+            "the library location changed".to_owned(),
+        )));
+    }
+    storage_of(state, root_id)
+}
+
 pub(crate) async fn source(state: &AppState, track: &TrackFile) -> Result<Source, HttpError> {
-    source_in(&*storage_of(state, &track.root_id)?, track).await
+    let storage = checked_storage(state, &track.root_id, track.source_version).await?;
+    source_in(&*storage, track).await
 }
 
 /// The storage backend of a root, or the error for a root without one.
@@ -278,9 +301,7 @@ async fn serve_track(
     headers: &HeaderMap,
     attachment: Option<&str>,
 ) -> Result<Response, HttpError> {
-    let storage = state
-        .storage(&track.root_id)
-        .ok_or_else(remote_not_supported)?;
+    let storage = checked_storage(state, &track.root_id, track.source_version).await?;
     let access = storage
         .access(&root_path(track)?)
         .await

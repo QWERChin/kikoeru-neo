@@ -110,8 +110,9 @@ pub async fn waveform(
 }
 
 /// Queues an analysis for an audio track that is about to play, unless it
-/// is measured already. It runs on its own task, so the caller neither
-/// waits for it nor fails with it.
+/// is measured already. It runs on a scheduler-tracked background task so the
+/// caller neither waits for it nor fails with it, while graceful shutdown
+/// cancels and drains it before closing database pools.
 pub(super) fn queue_quietly(
     state: &AppState,
     track: &TrackFile,
@@ -121,9 +122,10 @@ pub(super) fn queue_quietly(
     if track.kind != AUDIO {
         return;
     }
-    let (state, track_id) = (state.clone(), track.id);
+    let (task_state, track_id, source_version) = (state.clone(), track.id, track.source_version);
     let (size, mtime) = (size_of(opened), opened.mtime_ms());
-    tokio::spawn(async move {
+    state.scheduler().spawn_background(async move {
+        let state = task_state;
         match analysis::loudness(state.db(), track_id, size, mtime, now_ms()).await {
             Ok(None) => {}
             Ok(Some(_)) => return,
@@ -132,10 +134,16 @@ pub(super) fn queue_quietly(
                 return;
             }
         }
+        if state.scheduler().is_shutting_down() {
+            return;
+        }
         let Ok(media) = state.media() else { return };
         match state
             .scheduler()
-            .submit(spec(track_id, media), job(state.clone(), track_id))
+            .submit(
+                spec(track_id, source_version, media),
+                job(state.clone(), track_id, Some(source_version)),
+            )
             .await
         {
             Ok(submitted) => {
@@ -213,7 +221,7 @@ async fn queue(
     }
     // Joining a running analysis needs no disk space, so only new work is
     // checked. A remote source without a transcode is copied whole.
-    if tasks::active_id(state.db(), &dedupe_key(track.id))
+    if tasks::active_id(state.db(), &dedupe_key(track.id, track.source_version))
         .await?
         .is_none()
     {
@@ -226,7 +234,10 @@ async fn queue(
     drop(transcoded);
     let submitted = state
         .scheduler()
-        .submit(spec(track.id, media), job(state.clone(), track.id))
+        .submit(
+            spec(track.id, track.source_version, media),
+            job(state.clone(), track.id, Some(track.source_version)),
+        )
         .await
         .map_err(|error| submit_error(error, "分析队列已满，请稍后再试"))?;
     state.scheduler().add_requester(submitted.id, user_id);
@@ -299,16 +310,17 @@ async fn source(
     }
 }
 
-fn dedupe_key(track_id: i64) -> String {
-    format!("analysis:{track_id}")
+fn dedupe_key(track_id: i64, source_version: i64) -> String {
+    format!("analysis:{track_id}:{source_version}")
 }
 
-/// One analysis per track at a time, on the light lane behind probes.
-fn spec(track_id: i64, media: &super::Media) -> TaskSpec {
+/// One analysis per `(track_id, source_version)` at a time, on the light lane
+/// behind probes, so relocating a root isolates new requests from stale tasks.
+fn spec(track_id: i64, source_version: i64, media: &super::Media) -> TaskSpec {
     TaskSpec {
         kind: KIND,
-        dedupe_key: Some(dedupe_key(track_id)),
-        payload: json!({ "track_id": track_id }),
+        dedupe_key: Some(dedupe_key(track_id, source_version)),
+        payload: json!({ "track_id": track_id, "source_version": source_version }),
         lane: Lane::Light,
         timeout: Some(timeout(media)),
         queue_limit: Some(media.queue_limit),
@@ -318,7 +330,7 @@ fn spec(track_id: i64, media: &super::Media) -> TaskSpec {
 /// The scheduler job that measures track `track_id` and writes its
 /// waveform. A track measured meanwhile, with its waveform still cached,
 /// ends the task at once, and so does a track that is not audio.
-pub fn job(state: AppState, track_id: i64) -> Job {
+pub fn job(state: AppState, track_id: i64, expected_source_version: Option<i64>) -> Job {
     let queued = tokio::time::Instant::now();
     Box::new(move |ctx| {
         async move {
@@ -329,6 +341,9 @@ pub fn job(state: AppState, track_id: i64) -> Job {
                 .await
                 .map_err(|e| step_failed(task, track_id, "读取轨道失败", e))?
                 .ok_or_else(|| fail("轨道已经不存在"))?;
+            if expected_source_version.is_some_and(|v| v != track.source_version) {
+                return Err(fail("源文件在分析期间变了，请重试"));
+            }
             if track.kind != AUDIO {
                 return Ok(None);
             }
@@ -397,9 +412,17 @@ fn timeout(media: &super::Media) -> Duration {
 }
 
 /// Rebuilds a queued analysis left by the previous process.
-pub fn rebuild(state: &AppState, track_id: i64) -> Option<(Lane, Option<Duration>, Job)> {
+pub fn rebuild(
+    state: &AppState,
+    track_id: i64,
+    source_version: Option<i64>,
+) -> Option<(Lane, Option<Duration>, Job)> {
     let timeout = timeout(state.media().ok()?);
-    Some((Lane::Light, Some(timeout), job(state.clone(), track_id)))
+    Some((
+        Lane::Light,
+        Some(timeout),
+        job(state.clone(), track_id, source_version),
+    ))
 }
 
 /// `GET /api/me/settings`.

@@ -9,8 +9,7 @@ use neo_db::Db;
 use neo_scanner::{
     Observer, Root, ScanError, Stage, Summary,
     metadata::{
-        CoverDirs, FolderCoverSummary, MetadataProvider, MetadataSummary, fetch_missing_except,
-        fill_from_folders,
+        CoverDirs, FolderCoverSummary, MetadataProvider, MetadataSummary, fill_from_folders,
     },
     scan_root,
 };
@@ -160,14 +159,41 @@ pub fn job(env: ScanEnv, root_id: String, storage: Arc<dyn Storage>, kind: RootK
             // Set once the scan reaches its track stage, by which time every
             // work it found is in the database.
             let (works_ready, mut ready) = watch::channel(false);
+            // Stage messages are persisted by a sibling future inside this job
+            // instead of detached spawns, so shutdown and task completion wait
+            // for every in-flight message write.
+            let (msg_tx, mut msg_rx) = watch::channel::<Option<String>>(None);
+            let flush_messages = {
+                let db = env.db.clone();
+                let task_id = ctx.task_id;
+                let cancel = ctx.cancel.clone();
+                async move {
+                    loop {
+                        tokio::select! {
+                            biased;
+                            () = cancel.cancelled() => break,
+                            changed = msg_rx.changed() => {
+                                if changed.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                        let text = msg_rx.borrow_and_update().clone();
+                        if let Some(text) = text {
+                            let _ =
+                                neo_db::tasks::set_message(&db, task_id, &text, neo_db::now_ms())
+                                    .await;
+                        }
+                    }
+                }
+            };
             let observer = TaskObserver {
                 cancel: &ctx.cancel,
                 progress: ctx.progress(),
                 probes: probe_tx,
                 works_ready,
                 message: MessageWriter {
-                    db: env.db.clone(),
-                    task_id: ctx.task_id,
+                    tx: msg_tx,
                     last: std::sync::Mutex::new(None),
                 },
             };
@@ -218,17 +244,22 @@ pub fn job(env: ScanEnv, root_id: String, storage: Arc<dyn Storage>, kind: RootK
                         task: &observer,
                         count: &early_count,
                     };
-                    tokio::select! {
-                        fetched = fetch_missing_except(
+                    match meta
+                        .dirs
+                        .fetch_missing_except_until(
                             &env.db,
                             meta.provider.as_ref(),
-                            &meta.dirs,
                             root.id,
                             &quiet,
                             neo_db::now_ms,
                             &mut tried,
-                        ) => Some(fetched),
-                        () = cancel.cancelled() => None,
+                            cancel.cancelled(),
+                        )
+                        .await
+                    {
+                        Ok(Some(fetched)) => Some(Ok(fetched)),
+                        Ok(None) => None,
+                        Err(e) => Some(Err(e)),
                     }
                 };
                 let (scanned, early) = tokio::join!(scanning, early);
@@ -244,21 +275,24 @@ pub fn job(env: ScanEnv, root_id: String, storage: Arc<dyn Storage>, kind: RootK
                             // With DLsite unreachable a second pass would
                             // only wait out its retries again.
                             if fetched.unavailable == 0 && !observer.is_cancelled() {
-                                // Raced against cancel: a fetch can wait on a
-                                // backup's covers lock for a long time. A
-                                // cover already being published finishes on
-                                // its own task.
-                                let rest = tokio::select! {
-                                    rest = fetch_missing_except(
+                                // Cooperative cancellation stops between works
+                                // and before any DB/cover write; an already-started
+                                // commit completes inline inside this job.
+                                let Some(rest) = meta
+                                    .dirs
+                                    .fetch_missing_except_until(
                                         &env.db,
                                         meta.provider.as_ref(),
-                                        &meta.dirs,
                                         root.id,
                                         &observer,
                                         neo_db::now_ms,
                                         &mut tried,
-                                    ) => rest.map_err(ScanError::Db)?,
-                                    () = cancel.cancelled() => return Err(ScanError::Cancelled),
+                                        cancel.cancelled(),
+                                    )
+                                    .await
+                                    .map_err(ScanError::Db)?
+                                else {
+                                    return Err(ScanError::Cancelled);
                                 };
                                 fetched.fetched += rest.fetched;
                                 fetched.not_found += rest.not_found;
@@ -290,11 +324,12 @@ pub fn job(env: ScanEnv, root_id: String, storage: Arc<dyn Storage>, kind: RootK
                     Ok((summary, metadata, covers))
                 }
                 .await;
-                // Closes the channel, so the submitter ends once it drains.
+                // Closes the probe and message channels so both sibling futures
+                // drain and exit before the scan job returns.
                 drop(observer);
                 outcome
             };
-            let (outcome, ()) = tokio::join!(scan, submit);
+            let (outcome, (), ()) = tokio::join!(scan, submit, flush_messages);
             // Failed and cancelled scans count too: the next automatic scan
             // is due one interval after any scan.
             if let Err(e) = neo_db::roots::record_scan_end(&db, &root_id, neo_db::now_ms()).await {
@@ -370,8 +405,7 @@ struct TaskObserver<'a> {
 }
 
 struct MessageWriter {
-    db: Db,
-    task_id: i64,
+    tx: watch::Sender<Option<String>>,
     last: std::sync::Mutex<Option<(Stage, std::time::Instant)>>,
 }
 
@@ -397,12 +431,7 @@ impl MessageWriter {
             Stage::Metadata => format!("抓取元数据 {done}/{total}"),
             Stage::Covers => format!("读取封面 {done}/{total}"),
         };
-        let db = self.db.clone();
-        let id = self.task_id;
-        // The observer is synchronous; the write is best effort.
-        tokio::spawn(async move {
-            let _ = neo_db::tasks::set_message(&db, id, &text, neo_db::now_ms()).await;
-        });
+        let _ = self.tx.send_replace(Some(text));
     }
 }
 

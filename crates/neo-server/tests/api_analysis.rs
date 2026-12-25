@@ -148,7 +148,7 @@ async fn prepare_queues_an_analysis_without_waiting_for_it() {
                 .unwrap();
         if rows == 1 {
             let kind: String =
-                sqlx::query_scalar("SELECT kind FROM tasks WHERE dedupe_key = 'analysis:1'")
+                sqlx::query_scalar("SELECT kind FROM tasks WHERE dedupe_key = 'analysis:1:0'")
                     .fetch_one(&app.db.sqlite().unwrap().read)
                     .await
                     .unwrap();

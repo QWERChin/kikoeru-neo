@@ -28,7 +28,7 @@ use tokio::sync::Semaphore;
 use super::{
     AppState, HttpError,
     extract::{ApiJson, ApiPath, CurrentUser, MediaUser},
-    media::{name_root, named, root_path, serve_local, source_in, storage_error, storage_of},
+    media::{checked_storage, name_root, named, root_path, serve_local, source_in, storage_error},
 };
 use crate::tasks::{Job, JobError, Lane, SubmitError, TaskSpec};
 
@@ -384,15 +384,7 @@ impl Opened {
 }
 
 pub(crate) async fn open_source(state: &AppState, track: &TrackFile) -> Result<Opened, HttpError> {
-    // The registry and source version change together under this lock.
-    // Keep the selected backend after releasing it, including during I/O.
-    let storage = {
-        let _changes = state.lock_root_changes().await;
-        if media::source_version(state.db(), &track.root_id).await? != Some(track.source_version) {
-            return Err(unavailable("the library location changed"));
-        }
-        storage_of(state, &track.root_id)?
-    };
+    let storage = checked_storage(state, &track.root_id, track.source_version).await?;
     Ok(match source_in(&*storage, track).await? {
         Source::LocalFile(local) => Opened::Local(local),
         Source::Remote(remote) => Opened::Remote(remote),
@@ -844,16 +836,19 @@ pub(super) async fn restat(
     state: &AppState,
     track: &TrackFile,
 ) -> Result<(u64, Option<i64>), MediaError> {
-    if media::source_version(state.db(), &track.root_id)
-        .await
-        .map_err(|_| MediaError::SourceChanged)?
-        != Some(track.source_version)
-    {
-        return Err(MediaError::SourceChanged);
-    }
-    let storage = state
-        .storage(&track.root_id)
-        .ok_or(MediaError::SourceChanged)?;
+    let storage = {
+        let _changes = state.lock_root_changes().await;
+        if media::source_version(state.db(), &track.root_id)
+            .await
+            .map_err(|_| MediaError::SourceChanged)?
+            != Some(track.source_version)
+        {
+            return Err(MediaError::SourceChanged);
+        }
+        state
+            .storage(&track.root_id)
+            .ok_or(MediaError::SourceChanged)?
+    };
     let path = root_path(track).map_err(|_| MediaError::SourceChanged)?;
     let entry = storage.stat(&path).await.map_err(|error| {
         tracing::warn!(track = track.id, error = %storage_error(error).message, "re-stat failed");
@@ -951,7 +946,10 @@ pub fn rebuild_task(state: &AppState, row: &TaskRow) -> Option<(Lane, Option<Dur
             Some(PROBE_JOB_TIMEOUT),
             probe_job(state.clone(), track_id),
         )),
-        "analysis" => super::analysis::rebuild(state, track_id),
+        "analysis" => {
+            let source_version = payload.get("source_version").and_then(|v| v.as_i64());
+            super::analysis::rebuild(state, track_id, source_version)
+        }
         _ => None,
     }
 }
@@ -993,5 +991,83 @@ mod tests {
             "{:?}",
             log.lines()
         );
+    }
+
+    #[tokio::test]
+    async fn restat_waits_for_root_changes_and_rejects_stale_source_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir_a = dir.path().join("a");
+        let dir_b = dir.path().join("b");
+        std::fs::create_dir_all(dir_a.join("RJ001")).unwrap();
+        std::fs::create_dir_all(dir_b.join("RJ001")).unwrap();
+        std::fs::write(dir_a.join("RJ001/01.mp3"), b"same-len-a").unwrap();
+        std::fs::write(dir_b.join("RJ001/01.mp3"), b"same-len-b").unwrap();
+
+        let db = neo_db::Db::open_sqlite(&dir.path().join("neo.sqlite3"))
+            .await
+            .unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO roots (id, display_name, source_version) VALUES ('extra', 'Extra', 0);
+             INSERT INTO works (id, code, title, metadata_src, created_at, updated_at)
+               VALUES (1, 'RJ000001', 'W', 'scan', 0, 0);
+             INSERT INTO work_locations (id, work_id, root_id, rel_path, display_path)
+               VALUES (1, 1, 'extra', CAST('RJ001' AS BLOB), 'RJ001');
+             INSERT INTO tracks (id, work_id, location_id, rel_path, display_path, sort_key, kind, size, mtime)
+               VALUES (1, 1, 1, CAST('01.mp3' AS BLOB), '01.mp3', 'a', 'audio', 10, 1000);",
+        )
+        .execute(&db.sqlite().unwrap().write)
+        .await
+        .unwrap();
+
+        let state = AppState::new(
+            db.clone(),
+            crate::token::Tokens::new(b"test signing key, 32 bytes long!"),
+            vec![],
+        )
+        .with_storages(vec![(
+            "extra".to_owned(),
+            Arc::new(neo_storage::LocalStorage::new(dir_a.clone())) as _,
+        )]);
+        let track = media::track_file(&db, 1).await.unwrap().unwrap();
+        assert_eq!(track.source_version, 0);
+
+        // Hold `lock_root_changes()` as `roots::update` does while relocating.
+        let changes = state.lock_root_changes().await;
+        let check = tokio::spawn({
+            let state = state.clone();
+            let track = track.clone();
+            async move { restat(&state, &track).await }
+        });
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(
+            !check.is_finished(),
+            "A-S2: restat must synchronize on lock_root_changes()"
+        );
+
+        // Complete the simulated relocation: bump source_version and swap storage.
+        sqlx::raw_sql("UPDATE roots SET source_version = 1 WHERE id = 'extra'")
+            .execute(&db.sqlite().unwrap().write)
+            .await
+            .unwrap();
+        state.put_root(
+            crate::http::RootEntry {
+                id: "extra".into(),
+                kind: neo_core::dto::RootKind::Local,
+                source: neo_core::dto::RootSource::Db,
+                settings: neo_core::dto::RootSettings::Local {
+                    path: dir_b.display().to_string(),
+                    watch: false,
+                    auto_scan_interval: None,
+                },
+            },
+            Some(Arc::new(neo_storage::LocalStorage::new(dir_b)) as _),
+        );
+        drop(changes);
+
+        assert!(
+            matches!(check.await.unwrap(), Err(MediaError::SourceChanged)),
+            "A-S2: restat must fail with SourceChanged after root relocation"
+        );
+        db.close().await;
     }
 }

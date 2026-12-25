@@ -33,6 +33,28 @@ use tokio::time::Instant;
 #[path = "support/commit_proxy.rs"]
 mod commit_proxy;
 
+fn tiny_jpeg(rgb: [u8; 3]) -> Vec<u8> {
+    let img = image::RgbImage::from_pixel(2, 2, image::Rgb(rgb));
+    let mut out = Vec::new();
+    image::DynamicImage::ImageRgb8(img)
+        .write_to(
+            &mut std::io::Cursor::new(&mut out),
+            image::ImageFormat::Jpeg,
+        )
+        .unwrap();
+    out
+}
+
+fn dlsite_jpeg() -> &'static [u8] {
+    static BYTES: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    BYTES.get_or_init(|| tiny_jpeg([200, 40, 40]))
+}
+
+fn asmr_jpeg() -> &'static [u8] {
+    static BYTES: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    BYTES.get_or_init(|| tiny_jpeg([40, 80, 200]))
+}
+
 #[derive(Default)]
 struct Fake {
     /// Requests per path, with the time they arrived.
@@ -135,7 +157,7 @@ async fn image(
         *left -= 1;
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
-    (&b"jpeg bytes"[..]).into_response()
+    dlsite_jpeg().into_response()
 }
 
 /// Starts the fake on a free port and returns a provider pointed at it.
@@ -263,7 +285,7 @@ async fn new_works_get_metadata_and_a_cover() {
     assert_eq!(w["cover_version"], 1);
     assert_eq!(
         std::fs::read(lib.dirs.covers.join("1.jpg")).unwrap(),
-        b"jpeg bytes"
+        dlsite_jpeg()
     );
     assert_eq!(std::fs::read_dir(&lib.dirs.tmp).unwrap().count(), 0);
 
@@ -322,7 +344,7 @@ async fn manual_metadata_and_imported_covers_need_force() {
     assert_eq!(w["cover_src"], "dlsite");
     assert_eq!(
         std::fs::read(lib.dirs.covers.join("2.jpg")).unwrap(),
-        b"jpeg bytes"
+        dlsite_jpeg()
     );
 }
 
@@ -347,7 +369,7 @@ async fn a_folder_cover_gives_way_to_the_dlsite_cover() {
     );
     assert_eq!(
         std::fs::read(lib.dirs.covers.join("1.jpg")).unwrap(),
-        b"jpeg bytes"
+        dlsite_jpeg()
     );
 }
 
@@ -428,7 +450,7 @@ async fn an_unsettled_cover_leaves_metadata_for_the_scan_after_recovery() {
     );
     assert_eq!(lib.work(1).await, original);
     let target = lib.dirs.covers.join("1.jpg");
-    assert_eq!(std::fs::read(&target).unwrap(), b"jpeg bytes");
+    assert_eq!(std::fs::read(&target).unwrap(), dlsite_jpeg());
     assert!(lib.dirs.lock.read().await.contains(&1));
 
     // Storage works again, but only startup can settle the earlier swap.
@@ -478,7 +500,7 @@ async fn an_unsettled_cover_leaves_metadata_for_the_scan_after_recovery() {
     assert_eq!(work["metadata_src"], "dlsite");
     assert_eq!(work["cover_src"], "dlsite");
     assert_eq!(work["cover_version"], 1);
-    assert_eq!(std::fs::read(&target).unwrap(), b"jpeg bytes");
+    assert_eq!(std::fs::read(&target).unwrap(), dlsite_jpeg());
     assert_eq!(std::fs::read_dir(restarted.swap_dir()).unwrap().count(), 0);
     assert_eq!(std::fs::read_dir(&restarted.tmp).unwrap().count(), 0);
 }
@@ -510,7 +532,7 @@ async fn an_unsettled_cover_stays_retryable_when_the_next_cover_is_missing() {
         proxy.assert_disconnected().await;
         assert_eq!(lib.work(1).await, original);
         let target = lib.dirs.covers.join("1.jpg");
-        assert_eq!(std::fs::read(&target).unwrap(), b"jpeg bytes");
+        assert_eq!(std::fs::read(&target).unwrap(), dlsite_jpeg());
 
         fake.missing_covers
             .lock()
@@ -545,7 +567,7 @@ async fn an_unsettled_cover_stays_retryable_when_the_next_cover_is_missing() {
         assert_eq!(work["metadata_src"], "dlsite");
         assert_eq!(work["cover_src"], "dlsite");
         assert_eq!(work["cover_version"], 1);
-        assert_eq!(std::fs::read(&target).unwrap(), b"jpeg bytes");
+        assert_eq!(std::fs::read(&target).unwrap(), dlsite_jpeg());
         assert_eq!(std::fs::read_dir(restarted.swap_dir()).unwrap().count(), 0);
         assert_eq!(std::fs::read_dir(&restarted.tmp).unwrap().count(), 0);
     })
@@ -583,7 +605,7 @@ async fn disconnected_cover_commit(replacing: bool, committed: bool) {
         } else {
             // No metadata provider is involved, as with metadata.source = "none".
             assert!(
-                store_folder_cover(&proxy.db, &lib.dirs, id, b"jpeg bytes", 100)
+                store_folder_cover(&proxy.db, &lib.dirs, id, dlsite_jpeg(), 100)
                     .await
                     .is_err()
             );
@@ -600,7 +622,7 @@ async fn disconnected_cover_commit(replacing: bool, committed: bool) {
         assert_eq!(work["cover_src"], expected_source);
         assert_eq!(
             std::fs::read(&target).unwrap(),
-            b"jpeg bytes",
+            dlsite_jpeg(),
             "a lost reply must not undo the file swap"
         );
         assert!(
@@ -626,13 +648,13 @@ async fn disconnected_cover_commit(replacing: bool, committed: bool) {
             .await
             .unwrap();
         assert_eq!(lib.work(id).await["cover_version"], i64::from(committed));
-        assert_eq!(std::fs::read(&target).unwrap(), b"jpeg bytes");
+        assert_eq!(std::fs::read(&target).unwrap(), dlsite_jpeg());
 
         // Startup creates fresh locks and settles files against the stored version.
         let restarted = CoverDirs::new(lib.dirs.covers.clone(), lib.dirs.tmp.clone());
         assert_eq!(recover_cover_swaps(&lib.db, &restarted).await.unwrap(), 1);
         if committed {
-            assert_eq!(std::fs::read(&target).unwrap(), b"jpeg bytes");
+            assert_eq!(std::fs::read(&target).unwrap(), dlsite_jpeg());
         } else if replacing {
             assert_eq!(std::fs::read(&target).unwrap(), b"imported cover");
         } else {
@@ -685,7 +707,7 @@ async fn a_cover_is_not_replaced_while_a_reader_holds_the_lock() {
     assert_eq!(store.await.unwrap().unwrap(), FetchOutcome::Updated);
     assert_eq!(
         std::fs::read(lib.dirs.covers.join("2.jpg")).unwrap(),
-        b"jpeg bytes"
+        dlsite_jpeg()
     );
 }
 
@@ -733,7 +755,7 @@ async fn a_cover_is_not_replaced_while_a_backup_runs() {
     assert_eq!(store.await.unwrap().unwrap(), FetchOutcome::Updated);
     assert_eq!(
         std::fs::read(lib.dirs.covers.join("2.jpg")).unwrap(),
-        b"jpeg bytes"
+        dlsite_jpeg()
     );
 }
 
@@ -1088,7 +1110,7 @@ async fn asmr_mirror(known: &[u64], down: bool) -> (Arc<FakeAsmr>, url::Url) {
                     .into_response();
                 }
                 if path.starts_with("/api/cover/") {
-                    return (&b"asmr jpeg"[..]).into_response();
+                    return asmr_jpeg().into_response();
                 }
                 StatusCode::NOT_FOUND.into_response()
             }
@@ -1138,7 +1160,7 @@ async fn a_work_dlsite_does_not_have_comes_from_asmr_one() {
     assert_eq!(w["cover_src"], "asmr_one");
     assert_eq!(
         std::fs::read(lib.dirs.covers.join("3.jpg")).unwrap(),
-        b"asmr jpeg"
+        asmr_jpeg()
     );
     let tags: Vec<String> = testing::column(
         &lib.db,
@@ -1206,7 +1228,7 @@ async fn a_dlsite_cover_that_fails_is_taken_from_asmr_one() {
     assert_eq!(w["cover_src"], "asmr_one");
     assert_eq!(
         std::fs::read(lib.dirs.covers.join("1.jpg")).unwrap(),
-        b"asmr jpeg"
+        asmr_jpeg()
     );
 }
 

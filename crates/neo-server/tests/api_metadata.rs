@@ -11,6 +11,18 @@ use neo_scanner::metadata::{CoverDirs, DlsiteConfig, DlsiteProvider};
 use neo_server::{http::AppState, scan::MetadataEnv};
 use serde_json::{Value, json};
 
+fn sample_jpeg() -> Vec<u8> {
+    let img = image::RgbImage::from_pixel(2, 2, image::Rgb([180, 60, 90]));
+    let mut out = Vec::new();
+    image::DynamicImage::ImageRgb8(img)
+        .write_to(
+            &mut std::io::Cursor::new(&mut out),
+            image::ImageFormat::Jpeg,
+        )
+        .unwrap();
+    out
+}
+
 async fn fake_dlsite() -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}/", listener.local_addr().unwrap());
@@ -42,7 +54,7 @@ async fn fake_dlsite() -> String {
             "/maniax/product/info/ajax",
             get(|| async { Json(json!({})) }),
         )
-        .route("/img/main.jpg", get(|| async { &b"jpeg"[..] }));
+        .route("/img/main.jpg", get(|| async { sample_jpeg() }));
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     base
 }
@@ -123,7 +135,7 @@ async fn refresh_respects_manual_metadata_unless_forced() {
     );
     assert_eq!(
         std::fs::read(app.data_dir().join("covers/1.jpg")).unwrap(),
-        b"jpeg"
+        sample_jpeg()
     );
 
     let (_, body) = app

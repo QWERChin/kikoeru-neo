@@ -62,6 +62,7 @@ pub struct Running {
     address: SocketAddr,
     state: AppState,
     scheduler: Scheduler,
+    covers: CoverDirs,
     db: Db,
     stop: CancellationToken,
     /// Closes every open connection, for when draining takes too long.
@@ -95,6 +96,7 @@ impl Running {
     async fn stop_within(mut self, drain: Duration) -> Result<()> {
         let deadline = tokio::time::Instant::now() + drain + HTTP_CLOSE + SHUTDOWN_GRACE;
         let root_edits = self.state.close_root_edits();
+        self.covers.close_writers();
         // Tasks are told at once, not after every connection has drained,
         // which a slow client could put off until the drain timeout.
         self.scheduler.begin_shutdown();
@@ -127,6 +129,7 @@ impl Running {
             self.db,
             self._instance,
             root_edits,
+            self.covers,
             grace,
             deadline,
         )
@@ -144,6 +147,7 @@ async fn cleanup_within(
     db: Db,
     instance: std::fs::File,
     root_edits: tokio_util::task::TaskTracker,
+    covers: CoverDirs,
     grace: Duration,
     deadline: tokio::time::Instant,
 ) -> Result<()> {
@@ -152,6 +156,7 @@ async fn cleanup_within(
     let cleanup = tokio::spawn(async move {
         scheduler.shutdown(grace).await;
         root_edits.wait().await;
+        covers.close_and_wait_writers().await;
         db.close().await;
         drop(instance);
     });
@@ -222,7 +227,7 @@ pub async fn start(data_dir: DataDir, config: Config, web: Option<WebSource>) ->
     .with_scheduler(scheduler.clone())
     .with_storages(loaded.storages)
     .with_media(media)
-    .with_covers(cover_dirs);
+    .with_covers(cover_dirs.clone());
     let state = match metadata {
         Some(metadata) => state.with_metadata(metadata),
         None => state,
@@ -264,6 +269,7 @@ pub async fn start(data_dir: DataDir, config: Config, web: Option<WebSource>) ->
             db,
             instance,
             state.close_root_edits(),
+            cover_dirs,
             SHUTDOWN_GRACE,
             deadline,
         )
@@ -305,6 +311,7 @@ pub async fn start(data_dir: DataDir, config: Config, web: Option<WebSource>) ->
         address,
         state,
         scheduler,
+        covers: cover_dirs,
         db,
         stop,
         kill,
@@ -502,6 +509,109 @@ mod tests {
     /// Larger than the socket buffers on both ends of a loopback connection
     /// can hold, so the response write blocks.
     const TRACK_BYTES: u64 = 64 << 20;
+
+    #[tokio::test]
+    async fn stop_waits_for_in_flight_cover_writer_before_releasing_instance_lock() {
+        struct StaticCoverProvider {
+            downloaded: Arc<tokio::sync::Notify>,
+            jpeg: Vec<u8>,
+        }
+
+        #[async_trait::async_trait]
+        impl metadata::MetadataProvider for StaticCoverProvider {
+            async fn fetch(
+                &self,
+                code: &str,
+            ) -> Result<metadata::WorkMetadata, metadata::MetadataError> {
+                Ok(metadata::WorkMetadata {
+                    source: metadata::MetadataSource::Dlsite,
+                    title: format!("Fetched {code}"),
+                    circle: None,
+                    release_date: None,
+                    nsfw: false,
+                    dl_count: None,
+                    price: None,
+                    rate_average: None,
+                    rate_count: None,
+                    rank: None,
+                    rate_count_detail: None,
+                    vas: vec![],
+                    tags: vec![],
+                    cover_url: Some("https://img.dlsite.jp/cover.jpg".parse().unwrap()),
+                })
+            }
+
+            async fn cover(&self, _url: &url::Url) -> Result<Vec<u8>, metadata::MetadataError> {
+                self.downloaded.notify_one();
+                Ok(self.jpeg.clone())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = DataDir::prepare(&dir.path().join("data")).unwrap();
+        let config = Config::parse(
+            "listen = \"127.0.0.1:0\"\n[metadata]\nsource = \"none\"\n",
+            Path::new("config.toml"),
+        )
+        .unwrap();
+        let running = start(data_dir.clone(), config, None).await.unwrap();
+        let db = running.db.clone();
+        let covers = running.covers.clone();
+        sqlx::raw_sql(
+            "INSERT INTO works (id, code, title, metadata_src, cover_src, cover_version, created_at, updated_at)
+             VALUES (1, 'RJ01000001', 'Original', 'none', 'none', 0, 0, 0)",
+        )
+        .execute(&db.sqlite().unwrap().write)
+        .await
+        .unwrap();
+
+        let img = image::RgbImage::from_pixel(2, 2, image::Rgb([10, 20, 30]));
+        let mut jpeg = Vec::new();
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(
+                &mut std::io::Cursor::new(&mut jpeg),
+                image::ImageFormat::Jpeg,
+            )
+            .unwrap();
+        let downloaded = Arc::new(tokio::sync::Notify::new());
+        let provider = Arc::new(StaticCoverProvider {
+            downloaded: Arc::clone(&downloaded),
+            jpeg: jpeg.clone(),
+        });
+
+        // Hold `covers.lock.read()` so the writer enters `try_begin_write()`
+        // and pauses before acquiring `covers.lock.write()`.
+        let reader = covers.lock.read().await;
+        let writer = {
+            let (db, covers) = (db.clone(), covers.clone());
+            tokio::spawn(async move {
+                metadata::fetch_and_store(&db, provider.as_ref(), &covers, 1, false, 100).await
+            })
+        };
+        downloaded.notified().await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let stop = tokio::spawn(running.stop_within(Duration::ZERO));
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(
+            !stop.is_finished(),
+            "INV-A12: stop must wait for in-flight cover writer"
+        );
+        assert!(
+            data_dir.lock_instance().is_err(),
+            "INV-A12: serve.lock must stay held while cover writer is active"
+        );
+
+        drop(reader);
+        assert_eq!(
+            writer.await.unwrap().unwrap(),
+            metadata::FetchOutcome::Updated
+        );
+        stop.await.unwrap().unwrap();
+        // Once stop finishes, the database committed cleanly and serve.lock is free.
+        assert_eq!(std::fs::read(covers.covers.join("1.jpg")).unwrap(), jpeg);
+        assert!(data_dir.lock_instance().is_ok());
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn stop_bounds_synchronous_job_io_and_keeps_the_instance_locked() {

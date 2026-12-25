@@ -238,6 +238,11 @@ struct Inner {
     heavy: Arc<Semaphore>,
     light: LightQueue,
     scan: Arc<ScanQueue>,
+    /// Held in shared mode while a `Lane::Scan` enqueue or recovery commits its
+    /// DB row and registers the task in `ScanQueue`. Snapshot readers that see
+    /// a queued scan missing from `ScanQueue` wait on the exclusive side so
+    /// they never emit `queue_position: null` for a scan mid-admission.
+    scan_admission: tokio::sync::RwLock<()>,
     /// Serializes moves, so the order written to the database for the next
     /// start is the order the queue in memory ends up in.
     moves: tokio::sync::Mutex<()>,
@@ -284,6 +289,7 @@ impl Scheduler {
             heavy: Arc::new(Semaphore::new(heavy_jobs)),
             light: LightQueue::new(light_jobs),
             scan: Arc::new(ScanQueue::default()),
+            scan_admission: tokio::sync::RwLock::new(()),
             moves: tokio::sync::Mutex::new(()),
             live: Mutex::new(Registry::default()),
             requesters: Mutex::new(HashMap::new()),
@@ -325,6 +331,11 @@ impl Scheduler {
     }
 
     async fn enqueue_and_spawn(&self, spec: TaskSpec, job: Job) -> Result<Submitted, SubmitError> {
+        let _admitting = if spec.lane == Lane::Scan {
+            Some(self.0.scan_admission.read().await)
+        } else {
+            None
+        };
         let payload = spec.payload.to_string();
         let limit = spec
             .queue_limit
@@ -385,6 +396,11 @@ impl Scheduler {
         &self,
         items: Vec<(TaskSpec, Job)>,
     ) -> Result<Vec<Submitted>, SubmitError> {
+        let _admitting = if items.iter().any(|(spec, _)| spec.lane == Lane::Scan) {
+            Some(self.0.scan_admission.read().await)
+        } else {
+            None
+        };
         let mut db_items = Vec::with_capacity(items.len());
         let mut meta = Vec::with_capacity(items.len());
         for (spec, job) in items {
@@ -444,15 +460,17 @@ impl Scheduler {
     async fn wait_for_enqueue_commit(&self, id: i64, xid: &str, error: &sqlx::Error) -> bool {
         let status = tokio::time::timeout(
             ENQUEUE_COMMIT_WAIT,
-            self.0
-                .shutdown
-                .run_until_cancelled(self.retry_task_state(id, || async {
+            self.0.shutdown.run_until_cancelled(self.retry_task_state(
+                id,
+                &self.0.shutdown,
+                || async {
                     let status = tasks::enqueue_commit_status(&self.0.db, xid).await?;
                     Ok(
                         matches!(status, CommitStatus::Committed | CommitStatus::Aborted)
                             .then_some(status),
                     )
-                })),
+                },
+            )),
         )
         .await
         .ok()
@@ -481,6 +499,7 @@ impl Scheduler {
         F: Fn(&TaskRow) -> Option<(Lane, Option<Duration>, Job)>,
     {
         self.prune_rows().await;
+        let _admitting = self.0.scan_admission.read().await;
         let recovered = tasks::recover(&self.0.db, now_ms()).await?;
         for row in recovered.interrupted {
             let about = About {
@@ -739,6 +758,27 @@ impl Scheduler {
         self.0.shutdown.cancelled().await;
     }
 
+    pub(crate) fn is_shutting_down(&self) -> bool {
+        self.0.shutdown.is_cancelled()
+    }
+
+    /// Runs a short best-effort background task tracked by this scheduler so
+    /// graceful shutdown cancels and waits for it before closing database pools.
+    pub(crate) fn spawn_background(
+        &self,
+        work: impl std::future::Future<Output = ()> + Send + 'static,
+    ) {
+        let hold = self.0.tracker.token();
+        if self.0.shutdown.is_cancelled() || self.0.tracker.is_closed() {
+            return;
+        }
+        let shutdown = self.0.shutdown.clone();
+        self.spawn_tracked(async move {
+            let _hold = hold;
+            let _ = shutdown.run_until_cancelled_owned(work).await;
+        });
+    }
+
     /// The scan lane's slot, if no scan holds it. Work that must not
     /// interleave with a scan, such as deleting missing works, holds it
     /// for its duration; queued scans wait meanwhile.
@@ -750,6 +790,17 @@ impl Scheduler {
     /// once the running scan ends. `None` for any other task.
     pub fn queue_position(&self, id: i64) -> Option<usize> {
         self.0.scan.position(id)
+    }
+
+    /// Snapshot of every queued scan's 1-based position.
+    pub fn scan_positions(&self) -> HashMap<i64, usize> {
+        self.0.scan.positions()
+    }
+
+    /// Waits for any in-flight scan enqueue or recovery to finish registering
+    /// its queued scan row in `ScanQueue`.
+    pub async fn sync_scan_queue(&self) {
+        let _ = self.0.scan_admission.write().await;
     }
 
     /// Moves a queued scan to the front of the scan lane. The running scan
@@ -1070,7 +1121,7 @@ impl Scheduler {
     ) {
         let db = &self.0.db;
         let ended = self
-            .persist(id, || {
+            .persist_during_shutdown(id, || {
                 tasks::finish(db, id, state, result, message, now_ms())
             })
             .await;
@@ -1088,12 +1139,32 @@ impl Scheduler {
         F: Fn() -> Fut,
         Fut: std::future::Future<Output = Result<T, sqlx::Error>>,
     {
-        self.retry_task_state(id, || async { write().await.map(Some) })
+        self.retry_task_state(id, &self.0.shutdown, || async { write().await.map(Some) })
             .await
     }
 
+    /// Like [`Self::persist`], but keeps retrying transient database errors
+    /// across graceful shutdown until [`Inner::force_shutdown`] fires. Used for
+    /// `unstart` and `finish`, which commonly run after `shutdown` is already
+    /// cancelled.
+    async fn persist_during_shutdown<T, F, Fut>(&self, id: i64, write: F) -> Option<T>
+    where
+        F: Fn() -> Fut,
+        Fut: std::future::Future<Output = Result<T, sqlx::Error>>,
+    {
+        self.retry_task_state(id, &self.0.force_shutdown, || async {
+            write().await.map(Some)
+        })
+        .await
+    }
+
     /// A successful read can still be pending, such as an in-progress commit.
-    async fn retry_task_state<T, F, Fut>(&self, id: i64, query: F) -> Option<T>
+    async fn retry_task_state<T, F, Fut>(
+        &self,
+        id: i64,
+        stop: &CancellationToken,
+        query: F,
+    ) -> Option<T>
     where
         F: Fn() -> Fut,
         Fut: std::future::Future<Output = Result<Option<T>, sqlx::Error>>,
@@ -1109,7 +1180,7 @@ impl Scheduler {
             }
             tokio::select! {
                 () = tokio::time::sleep(delay) => {}
-                () = self.0.shutdown.cancelled() => return None,
+                () = stop.cancelled() => return None,
             }
             delay = (delay * 2).min(Duration::from_secs(30));
         }
@@ -1175,8 +1246,16 @@ impl Scheduler {
                 return true;
             }
             // Back to queued first, so that a cancel arriving after the
-            // runner is gone finds a queued row to cancel.
-            self.persist(id, || tasks::unstart(db, id, now_ms())).await;
+            // runner is gone finds a queued row to cancel. `shutdown` is
+            // already cancelled here, so retry transient DB errors until
+            // forced shutdown rather than giving up after one attempt.
+            if self
+                .persist_during_shutdown(id, || tasks::unstart(db, id, now_ms()))
+                .await
+                .is_none()
+            {
+                return false;
+            }
             if self.stay_queued(id) {
                 return false;
             }
