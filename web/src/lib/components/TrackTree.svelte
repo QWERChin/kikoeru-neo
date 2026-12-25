@@ -38,11 +38,6 @@
 		other: 'file'
 	};
 
-	/** The server answers 404 for a folder whose files are all missing. */
-	function hasDownloads(folder: TreeFolder): boolean {
-		return folder.files.some((f) => !f.track.missing) || folder.folders.some(hasDownloads);
-	}
-
 	function folderSummary(folder: TreeFolder): string {
 		const parts = [`${folder.playableCount} 条`];
 		if (folder.playableCount > 0 && folder.durationMs !== null) {
@@ -128,7 +123,7 @@
 	{#each folder.folders as child (child.path)}
 		{@const expanded = open.has(child.path)}
 		{@const downloadFolder =
-			onDownloadFolder && hasDownloads(child) ? () => onDownloadFolder?.(child) : undefined}
+			onDownloadFolder && child.hasDownloads ? () => onDownloadFolder?.(child) : undefined}
 		<li class="border-b border-separator last:border-b-0">
 			<div class="flex">
 				<button

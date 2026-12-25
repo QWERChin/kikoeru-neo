@@ -55,7 +55,10 @@
 		value === null ? placeholder : picked ? `${picked.label}（${picked.work_count}）` : missingLabel(value)
 	);
 	let searching = $derived(query.trim() !== '');
-	let shown = $derived(sortItems(filterItems(items, query), order));
+	// Sort once per `(items, order)` change; filtering preserves relative order
+	// so typing in the search field avoids re-running `Intl.Collator` sorts.
+	let sortedItems = $derived(sortItems(items, order));
+	let shown = $derived(filterItems(sortedItems, query));
 	let suggested = $derived(!searching && suggestions && suggestions.items.length > 0 ? suggestions.items : []);
 
 	interface Row {

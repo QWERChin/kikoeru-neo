@@ -61,27 +61,86 @@ export function parseVtt(text: string): Cue[] {
 	return cues.sort((a, b) => a.start - b.start);
 }
 
-/**
- * Index of the cue to highlight at `time` seconds, or -1 between cues. When
- * cues overlap, the one that started last wins, because it is the line that
- * was just spoken.
- */
-export function activeCueIndex(cues: readonly Cue[], time: number): number {
+export interface CueIndex {
+	length: number;
+	/** Maximum `end` across `cues[0..=i]`. */
+	prefixMaxEnd: Float64Array;
+	/** Index in `0..=i` with maximum `end` (later index breaks ties). */
+	prefixLastEnded: Int32Array;
+}
+
+const cueIndexCache = new WeakMap<readonly Cue[], CueIndex>();
+let lastCuesRef: readonly Cue[] | null = null;
+let lastCueIdx: CueIndex | null = null;
+
+export function getCueIndex(cues: readonly Cue[]): CueIndex {
+	const n = cues.length;
+	if (cues === lastCuesRef && lastCueIdx !== null && lastCueIdx.length === n) {
+		return lastCueIdx;
+	}
+	const cached = cueIndexCache.get(cues);
+	if (cached && cached.length === n) {
+		lastCuesRef = cues;
+		lastCueIdx = cached;
+		return cached;
+	}
+	const prefixMaxEnd = new Float64Array(n);
+	const prefixLastEnded = new Int32Array(n);
+	let bestEnd = -Infinity;
+	let bestIdx = -1;
+	for (let i = 0; i < n; i++) {
+		const end = cues[i]!.end;
+		if (bestIdx === -1 || end >= bestEnd) {
+			bestEnd = end;
+			bestIdx = i;
+		}
+		prefixMaxEnd[i] = bestEnd;
+		prefixLastEnded[i] = bestIdx;
+	}
+	const index: CueIndex = { length: n, prefixMaxEnd, prefixLastEnded };
+	cueIndexCache.set(cues, index);
+	lastCuesRef = cues;
+	lastCueIdx = index;
+	return index;
+}
+
+/** Index of the last cue starting at or before `time`, or -1. */
+export function lastCueAtOrBefore(cues: readonly Cue[], time: number): number {
 	let low = 0;
 	let high = cues.length - 1;
 	let last = -1;
 	while (low <= high) {
 		const mid = (low + high) >> 1;
-		if ((cues[mid]?.start ?? Infinity) <= time) {
+		if (cues[mid]!.start <= time) {
 			last = mid;
 			low = mid + 1;
 		} else {
 			high = mid - 1;
 		}
 	}
-	for (let i = last; i >= 0; i--) {
+	return last;
+}
+
+/** Internal helper when `last = lastCueAtOrBefore(cues, time)` is already known. */
+export function activeCueAt(cues: readonly Cue[], time: number, last: number): number {
+	if (last < 0) return -1;
+	const direct = cues[last];
+	if (direct && time < direct.end) return last;
+	const { prefixMaxEnd } = getCueIndex(cues);
+	if (prefixMaxEnd[last]! <= time) return -1;
+	for (let i = last - 1; i >= 0; i--) {
 		const cue = cues[i];
 		if (cue && time < cue.end) return i;
+		if (prefixMaxEnd[i]! <= time) return -1;
 	}
 	return -1;
+}
+
+/**
+ * Index of the cue to highlight at `time` seconds, or -1 between cues. When
+ * cues overlap, the one that started last wins, because it is the line that
+ * was just spoken.
+ */
+export function activeCueIndex(cues: readonly Cue[], time: number): number {
+	return activeCueAt(cues, time, lastCueAtOrBefore(cues, time));
 }
