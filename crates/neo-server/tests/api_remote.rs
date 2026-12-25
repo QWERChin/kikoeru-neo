@@ -429,15 +429,7 @@ const HUGE: u64 = 1 << 42;
 static MOVIE_MKV: LazyLock<Vec<u8>> = LazyLock::new(|| {
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("movie.mkv");
-    let status = std::process::Command::new("ffmpeg")
-        .args(["-nostdin", "-loglevel", "error", "-f", "lavfi", "-i"])
-        .arg("testsrc=size=320x240:rate=25:duration=8")
-        .args(["-f", "lavfi", "-i", "sine=duration=8"])
-        .args(["-c:v", "libx264", "-g", "25", "-c:a", "aac", "-y"])
-        .arg(&out)
-        .status()
-        .unwrap();
-    assert!(status.success());
+    common::ffmpeg_video(&out, 8, &["-c:v", "libx264", "-g", "25", "-c:a", "aac"]);
     std::fs::read(out).unwrap()
 });
 
@@ -452,15 +444,22 @@ static LATE_M4A: LazyLock<Vec<u8>> =
 fn generated(seconds: u32, format: &[&str]) -> Vec<u8> {
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("out");
-    let status = std::process::Command::new("ffmpeg")
-        .args(["-nostdin", "-loglevel", "error", "-f", "lavfi", "-i"])
-        .arg(format!("sine=duration={seconds}"))
-        .args(format)
-        .arg(&out)
-        .status()
-        .expect("ffmpeg must be on PATH for these tests");
-    assert!(status.success());
+    common::ffmpeg_audio(&out, &format!("sine=duration={seconds}"), format);
     std::fs::read(out).unwrap()
+}
+
+async fn prepare(
+    app: &App,
+    token: &str,
+    track: i64,
+    can_play: &[&str],
+) -> (StatusCode, serde_json::Value) {
+    app.send(
+        Req::post(&format!("/api/tracks/{track}/prepare"))
+            .token(token)
+            .json(serde_json::json!({"can_play": can_play})),
+    )
+    .await
 }
 
 async fn set_size(app: &App, id: i64) {
@@ -478,13 +477,7 @@ async fn set_size(app: &App, id: i64) {
 async fn a_small_remote_file_is_probed_whole_and_plays_directly() {
     let (app, _remote, token) = library().await;
     set_size(&app, 4).await;
-    let (status, body) = app
-        .send(
-            Req::post("/api/tracks/4/prepare")
-                .token(&token)
-                .json(serde_json::json!({"can_play": ["audio/wav"]})),
-        )
-        .await;
+    let (status, body) = prepare(&app, &token, 4, &["audio/wav"]).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["url"], "/api/tracks/4/stream");
     let duration: Option<i64> = sqlx::query_scalar("SELECT duration_ms FROM tracks WHERE id = 4")
@@ -498,13 +491,7 @@ async fn a_small_remote_file_is_probed_whole_and_plays_directly() {
 async fn a_large_remote_file_is_probed_from_its_start_without_storing_a_duration() {
     let (app, remote, token) = library().await;
     set_size(&app, 5).await;
-    let (status, body) = app
-        .send(
-            Req::post("/api/tracks/5/prepare")
-                .token(&token)
-                .json(serde_json::json!({"can_play": ["audio/wav"]})),
-        )
-        .await;
+    let (status, body) = prepare(&app, &token, 5, &["audio/wav"]).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(remote.seen.lock().unwrap()[0]["range"], "bytes=0-2097151");
     let (probe, duration): (Option<String>, Option<i64>) =
@@ -523,16 +510,9 @@ async fn a_large_remote_file_is_probed_from_its_start_without_storing_a_duration
 async fn a_remote_file_is_transcoded_from_a_full_copy() {
     let (app, _remote, token) = library().await;
     set_size(&app, 4).await;
-    let (status, body) = app
-        .send(
-            Req::post("/api/tracks/4/prepare")
-                .token(&token)
-                .json(serde_json::json!({"can_play": []})),
-        )
-        .await;
+    let (status, body) = prepare(&app, &token, 4, &[]).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
-    let task = wait_for_task(&app, &token, &body["task_id"]).await;
-    assert_eq!(task["state"], "done", "{task}");
+    app.wait_done(&token, &body["task_id"]).await;
     let (status, headers, _) = app
         .send_raw(Req::get("/api/tracks/4/playable").token(&token))
         .await;
@@ -620,47 +600,25 @@ async fn a_remote_file_longer_than_its_listing_is_refused() {
     assert_eq!(probe, None);
 }
 
-async fn wait_for_task(app: &App, token: &str, id: &serde_json::Value) -> serde_json::Value {
-    let uri = format!("/api/tasks/{id}");
-    for _ in 0..200 {
-        let (_, task) = app.send(Req::get(&uri).token(token)).await;
-        if !matches!(task["state"].as_str(), Some("queued" | "running")) {
-            return task;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
-    panic!("task {id} did not finish");
-}
-
 #[tokio::test]
 async fn a_disconnect_frees_an_archive_slot_while_upstream_stalls() {
-    use axum::{body::Body, http::Request};
-    use tower::ServiceExt;
     let (app, remote, token) = library().await;
     app.exec("UPDATE tracks SET missing_at = 1 WHERE id <> 1")
         .await;
     *remote.mode.lock().unwrap() = Upstream::Stalls;
-    let request = || {
-        Request::get("/api/works/2/download")
-            .header("authorization", format!("Bearer {token}"))
-            .extension(axum::extract::ConnectInfo(
-                "192.0.2.10:40000".parse::<std::net::SocketAddr>().unwrap(),
-            ))
-            .body(Body::empty())
-            .unwrap()
-    };
+    let req = || Req::get("/api/works/2/download").token(&token);
     let mut held = Vec::new();
     for _ in 0..2 {
-        held.push(app.router.clone().oneshot(request()).await.unwrap());
+        held.push(app.response(req()).await);
     }
-    let full = app.router.clone().oneshot(request()).await.unwrap();
+    let full = app.response(req()).await;
     assert_eq!(full.status(), StatusCode::TOO_MANY_REQUESTS);
     drop(held);
     // The tasks end on their next poll; wait for that rather than a fixed
     // time, and fail only if the slots never come back.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     loop {
-        let next = app.router.clone().oneshot(request()).await.unwrap();
+        let next = app.response(req()).await;
         if next.status() == StatusCode::OK {
             break;
         }
@@ -679,13 +637,7 @@ async fn a_disconnect_frees_an_archive_slot_while_upstream_stalls() {
 async fn a_remote_file_too_big_for_the_disk_is_refused_before_queueing() {
     let (app, _remote, token) = library().await;
     set_size(&app, 4).await;
-    let (status, _) = app
-        .send(
-            Req::post("/api/tracks/4/prepare")
-                .token(&token)
-                .json(serde_json::json!({"can_play": ["audio/wav"]})),
-        )
-        .await;
+    let (status, _) = prepare(&app, &token, 4, &["audio/wav"]).await;
     assert_eq!(status, StatusCode::OK);
     // Probed already, so prepare goes straight to the transcode decision.
     app.exec(&format!(
@@ -693,13 +645,7 @@ async fn a_remote_file_too_big_for_the_disk_is_refused_before_queueing() {
          WHERE id = 8"
     ))
     .await;
-    let (status, body) = app
-        .send(
-            Req::post("/api/tracks/8/prepare")
-                .token(&token)
-                .json(serde_json::json!({"can_play": []})),
-        )
-        .await;
+    let (status, body) = prepare(&app, &token, 8, &[]).await;
     assert_error(
         status,
         &body,
@@ -718,16 +664,9 @@ async fn a_remote_video_is_remuxed_to_hls() {
         MOVIE_MKV.len()
     ))
     .await;
-    let (status, body) = app
-        .send(
-            Req::post("/api/tracks/9/prepare")
-                .token(&token)
-                .json(serde_json::json!({"can_play": ["video/mp4"]})),
-        )
-        .await;
+    let (status, body) = prepare(&app, &token, 9, &["video/mp4"]).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
-    let task = wait_for_task(&app, &token, &body["task_id"]).await;
-    assert_eq!(task["state"], "done", "{task}");
+    app.wait_done(&token, &body["task_id"]).await;
     let (status, _, playlist) = app
         .send_raw(Req::get("/api/tracks/9/hls/index.m3u8").token(&token))
         .await;
@@ -765,8 +704,7 @@ async fn loudness_of(app: &App, token: &str, id: i64) -> f64 {
         match status {
             StatusCode::OK => return body["integrated_lufs"].as_f64().unwrap(),
             StatusCode::ACCEPTED => {
-                let task = wait_for_task(app, token, &body["task_id"]).await;
-                assert_eq!(task["state"], "done", "{task}");
+                app.wait_done(token, &body["task_id"]).await;
             }
             other => panic!("{uri} answered {other}: {body}"),
         }
@@ -779,21 +717,14 @@ async fn a_first_play_downloads_a_remote_file_once_and_measures_its_loudness() {
     // Transcoded: the analysis reads the transcode's output.
     let (app, remote, token) = library().await;
     set_size(&app, 5).await;
-    let (status, body) = app
-        .send(
-            Req::post("/api/tracks/5/prepare")
-                .token(&token)
-                .json(serde_json::json!({"can_play": []})),
-        )
-        .await;
+    let (status, body) = prepare(&app, &token, 5, &[]).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     // While the transcode runs, the loudness waits for it.
     let (status, waiting) = app
         .send(Req::get("/api/tracks/5/loudness").token(&token))
         .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{waiting}");
-    let task = wait_for_task(&app, &token, &body["task_id"]).await;
-    assert_eq!(task["state"], "done", "{task}");
+    app.wait_done(&token, &body["task_id"]).await;
     let transcoded = loudness_of(&app, &token, 5).await;
     assert_eq!(
         whole_fetches(&remote),
@@ -804,13 +735,7 @@ async fn a_first_play_downloads_a_remote_file_once_and_measures_its_loudness() {
     // Direct: the analysis copies the file itself, after the player started.
     let (app, remote, token) = library().await;
     set_size(&app, 5).await;
-    let (status, body) = app
-        .send(
-            Req::post("/api/tracks/5/prepare")
-                .token(&token)
-                .json(serde_json::json!({"can_play": ["audio/wav"]})),
-        )
-        .await;
+    let (status, body) = prepare(&app, &token, 5, &["audio/wav"]).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let (status, _, _) = app
         .send_raw(
@@ -865,16 +790,9 @@ async fn a_remote_file_without_mtime_is_analysed_from_its_own_copy() {
     )
     .await;
     set_size(&app, 10).await;
-    let (status, body) = app
-        .send(
-            Req::post("/api/tracks/10/prepare")
-                .token(&token)
-                .json(serde_json::json!({"can_play": []})),
-        )
-        .await;
+    let (status, body) = prepare(&app, &token, 10, &[]).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
-    let task = wait_for_task(&app, &token, &body["task_id"]).await;
-    assert_eq!(task["state"], "done", "{task}");
+    app.wait_done(&token, &body["task_id"]).await;
     loudness_of(&app, &token, 10).await;
     assert_eq!(
         whole_fetches(&remote),
@@ -897,13 +815,7 @@ async fn the_wait_before_a_remote_copy_is_not_part_of_the_job_timeout() {
     })
     .await;
     set_size(&app, 5).await;
-    let (status, body) = app
-        .send(
-            Req::post("/api/tracks/5/prepare")
-                .token(&token)
-                .json(serde_json::json!({"can_play": ["audio/wav"]})),
-        )
-        .await;
+    let (status, body) = prepare(&app, &token, 5, &["audio/wav"]).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     loudness_of(&app, &token, 5).await;
 }
@@ -912,24 +824,11 @@ async fn the_wait_before_a_remote_copy_is_not_part_of_the_job_timeout() {
 async fn a_client_that_stops_reading_a_remote_file_frees_its_upstream() {
     // A paused player keeps its response open and reads nothing. Holding
     // the upstream for it would keep one of the root's transfer slots.
-    use axum::{body::Body, http::Request};
-    use tower::ServiceExt;
     let (app, remote, token) = library().await;
     *remote.mode.lock().unwrap() = Upstream::Endless;
     let held = app
-        .router
-        .clone()
-        .oneshot(
-            Request::get("/api/tracks/1/stream")
-                .header("authorization", format!("Bearer {token}"))
-                .extension(axum::extract::ConnectInfo(
-                    "192.0.2.10:40000".parse::<std::net::SocketAddr>().unwrap(),
-                ))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+        .response(Req::get("/api/tracks/1/stream").token(&token))
+        .await;
     assert_eq!(held.status(), StatusCode::OK);
     assert_eq!(*remote.live.lock().unwrap(), 1);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
@@ -948,24 +847,11 @@ async fn a_client_that_stops_reading_a_remote_file_frees_its_upstream() {
 
 #[tokio::test]
 async fn a_client_that_leaves_while_the_upstream_is_quiet_frees_it() {
-    use axum::{body::Body, http::Request};
-    use tower::ServiceExt;
     let (app, remote, token) = library().await;
     *remote.mode.lock().unwrap() = Upstream::Stalls;
     let held = app
-        .router
-        .clone()
-        .oneshot(
-            Request::get("/api/tracks/1/stream")
-                .header("authorization", format!("Bearer {token}"))
-                .extension(axum::extract::ConnectInfo(
-                    "192.0.2.10:40000".parse::<std::net::SocketAddr>().unwrap(),
-                ))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+        .response(Req::get("/api/tracks/1/stream").token(&token))
+        .await;
     assert_eq!(*remote.live.lock().unwrap(), 1);
     drop(held);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);

@@ -1,22 +1,8 @@
 import { expect, test, type Page } from '@playwright/test';
+import { mockRequests, openSettingsLink as openSettings, signIn } from './helpers';
 
 // The mock library has 93 works: the three contract samples and the 90
 // synthetic works of src/lib/api/mock-catalog.ts.
-
-async function signIn(page: Page) {
-	await page.goto('/login');
-	await page.getByRole('textbox', { name: '用户名' }).fill('admin');
-	await page.getByLabel('密码').fill('any password');
-	await page.getByRole('button', { name: '登录' }).click();
-	await expect(page.getByRole('heading', { name: '资料库', level: 1 })).toBeVisible();
-}
-
-// The mock keeps the settings in memory, so the test moves through the
-// app's own links instead of page.goto, which would reload it.
-async function openSettings(page: Page) {
-	await page.locator('a[href="/settings"]:visible').first().click();
-	await expect(page.getByRole('heading', { name: '设置', level: 1 })).toBeVisible();
-}
 
 async function openLibrary(page: Page) {
 	await page.locator('a[href="/library"]:visible').first().click();
@@ -24,10 +10,7 @@ async function openLibrary(page: Page) {
 }
 
 const cards = (page: Page) => page.locator('ul[aria-busy="false"]').getByRole('article');
-const worksRequests = (page: Page) =>
-	page.evaluate(
-		() => (globalThis as { __kikoeruMockRequests?: Record<string, number> }).__kikoeruMockRequests?.['GET /works'] ?? 0
-	);
+const worksRequests = (page: Page) => mockRequests(page, 'GET /works');
 
 test('the chosen page size pages the library and is saved with the account', async ({ page }) => {
 	await signIn(page);

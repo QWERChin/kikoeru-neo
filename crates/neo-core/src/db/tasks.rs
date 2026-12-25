@@ -42,6 +42,27 @@ pub enum Enqueued {
     QueueFull,
 }
 
+/// One task in a batch enqueue transaction.
+#[derive(Debug, Clone)]
+pub struct BatchEnqueueItem {
+    pub kind: String,
+    pub dedupe_key: Option<String>,
+    pub payload: String,
+}
+
+/// Result of a batch enqueue transaction.
+#[derive(Debug)]
+pub enum BatchEnqueued {
+    /// One entry per input item: `(task_id, created)`.
+    Committed(Vec<(i64, bool)>),
+    /// PostgreSQL lost the commit acknowledgement after inserting `created` rows.
+    CommitUnknown {
+        entries: Vec<(i64, bool)>,
+        xid: String,
+        error: sqlx::Error,
+    },
+}
+
 /// The outcome of a PostgreSQL enqueue transaction whose acknowledgement was lost.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommitStatus {

@@ -1,4 +1,4 @@
-import { activeCueIndex, type Cue } from './vtt';
+import { activeCueAt, getCueIndex, lastCueAtOrBefore, type Cue } from './vtt';
 
 /** The two lines the floating subtitle card shows at a moment. */
 export interface FloatLines {
@@ -9,31 +9,17 @@ export interface FloatLines {
 	next: string | null;
 }
 
-/** Index of the first cue that starts after `time`, or `cues.length`. */
-function firstAfter(cues: readonly Cue[], time: number): number {
-	let low = 0;
-	let high = cues.length;
-	while (low < high) {
-		const mid = (low + high) >> 1;
-		if ((cues[mid]?.start ?? Infinity) <= time) low = mid + 1;
-		else high = mid;
-	}
-	return low;
-}
-
 export function floatLines(cues: readonly Cue[], time: number): FloatLines {
-	const active = activeCueIndex(cues, time);
-	const upcoming = firstAfter(cues, time);
+	const last = lastCueAtOrBefore(cues, time);
+	const upcoming = last + 1;
 	const next = cues[upcoming]?.text ?? null;
+	const active = activeCueAt(cues, time, last);
 	if (active >= 0) return { current: cues[active]?.text ?? null, spoken: true, next };
+	if (last < 0) return { current: null, spoken: false, next };
 	// Every cue that started has ended. The one that ended last was heard
 	// last; a short cue inside a longer one starts later but ends earlier.
-	let last: Cue | null = null;
-	for (let i = 0; i < upcoming; i++) {
-		const cue = cues[i];
-		if (cue && (!last || cue.end >= last.end)) last = cue;
-	}
-	return { current: last?.text ?? null, spoken: false, next };
+	const lastIdx = getCueIndex(cues).prefixLastEnded[last]!;
+	return { current: cues[lastIdx]?.text ?? null, spoken: false, next };
 }
 
 /**

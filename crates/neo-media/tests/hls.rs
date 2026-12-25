@@ -1,11 +1,13 @@
 //! HLS for video with the real ffmpeg, on generated test pictures.
 
+mod common;
+
 use std::{
     path::{Path, PathBuf},
-    process::Command,
     time::Duration,
 };
 
+use common::{assert_empty_dir, cache_key, ffmpeg_lavfi};
 use neo_media::{
     CacheKey, HlsJob, HlsMode, Input, MediaError, PLAYLIST, Tools, TranscodeCache, probe,
     transcode_hls,
@@ -15,38 +17,19 @@ use tokio_util::sync::CancellationToken;
 
 /// A test picture with a tone, encoded as `codecs` into `name`.
 pub fn video(dir: &Path, name: &str, seconds: u32, codecs: &[&str]) -> PathBuf {
-    let path = dir.join(name);
-    let status = Command::new("ffmpeg")
-        .args([
-            "-nostdin",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-f",
-            "lavfi",
-            "-i",
-        ])
-        .arg(format!("testsrc=size=320x240:rate=25:duration={seconds}"))
-        .args(["-f", "lavfi", "-i"])
-        .arg(format!("sine=duration={seconds}"))
-        .args(codecs)
-        .arg("-y")
-        .arg(&path)
-        .status()
-        .expect("ffmpeg must be on PATH for these tests");
-    assert!(status.success());
-    path
+    ffmpeg_lavfi(
+        dir,
+        name,
+        &[
+            &format!("testsrc=size=320x240:rate=25:duration={seconds}"),
+            &format!("sine=duration={seconds}"),
+        ],
+        codecs,
+    )
 }
 
 fn key(mode: HlsMode, size: u64) -> CacheKey {
-    CacheKey {
-        root_id: "local".into(),
-        source_version: 0,
-        path: b"RJ01/video/movie".to_vec(),
-        size,
-        mtime: Some(1_700_000_000_000),
-        params: mode.params(),
-    }
+    cache_key(b"RJ01/video/movie", size, mode.params())
 }
 
 async fn run(
@@ -163,40 +146,19 @@ async fn copying_a_codec_hls_cannot_hold_fails_and_leaves_nothing() {
         matches!(error, MediaError::BadOutput | MediaError::Failed { .. }),
         "{error:?}"
     );
-    assert_eq!(
-        std::fs::read_dir(dir.path().join("cache/tmp"))
-            .unwrap()
-            .count(),
-        0
-    );
-    assert_eq!(
-        std::fs::read_dir(dir.path().join("cache/transcode"))
-            .unwrap()
-            .count(),
-        0
-    );
+    assert_empty_dir(&dir.path().join("cache/tmp"));
+    assert_empty_dir(&dir.path().join("cache/transcode"));
 }
 
 #[tokio::test]
 async fn odd_sized_video_is_scaled_to_even_dimensions() {
     let dir = tempfile::tempdir().unwrap();
-    let source = dir.path().join("odd.mkv");
-    let status = Command::new("ffmpeg")
-        .args([
-            "-nostdin",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-f",
-            "lavfi",
-            "-i",
-        ])
-        .arg("testsrc=size=321x241:rate=25:duration=3")
-        .args(["-c:v", "libvpx-vp9", "-y"])
-        .arg(&source)
-        .status()
-        .unwrap();
-    assert!(status.success());
+    let source = ffmpeg_lavfi(
+        dir.path(),
+        "odd.mkv",
+        &["testsrc=size=321x241:rate=25:duration=3"],
+        &["-c:v", "libvpx-vp9"],
+    );
     let cache = TranscodeCache::open(&dir.path().join("cache"), u64::MAX, 0).unwrap();
     let published = run(&cache, &source, HlsMode::Transcode).await.unwrap();
     let first = &segments(&published.path)[0];
@@ -222,16 +184,12 @@ async fn large_video_is_scaled_down_to_1080p_keeping_its_shape() {
         ("2880x2160", (1440, 1080)),
         ("640x360", (640, 360)),
     ] {
-        let source = dir.path().join(format!("{size}.avi"));
-        let status = Command::new("ffmpeg")
-            .args(["-nostdin", "-hide_banner", "-loglevel", "error"])
-            .args(["-f", "lavfi", "-i"])
-            .arg(format!("testsrc=size={size}:rate=25:duration=1"))
-            .args(["-c:v", "mpeg4", "-y"])
-            .arg(&source)
-            .status()
-            .unwrap();
-        assert!(status.success());
+        let source = ffmpeg_lavfi(
+            dir.path(),
+            &format!("{size}.avi"),
+            &[&format!("testsrc=size={size}:rate=25:duration=1")],
+            &["-c:v", "mpeg4"],
+        );
         let cache =
             TranscodeCache::open(&dir.path().join(format!("cache-{size}")), u64::MAX, 0).unwrap();
         let published = run(&cache, &source, HlsMode::Transcode).await.unwrap();
@@ -327,12 +285,7 @@ async fn an_expired_set_still_being_sent_is_replaced() {
     assert!(second.path.join(PLAYLIST).exists());
     let published = std::fs::metadata(&second.path).unwrap().modified().unwrap();
     assert!(published > week_ago, "the expired set was replaced");
-    assert_eq!(
-        std::fs::read_dir(dir.path().join("cache/tmp"))
-            .unwrap()
-            .count(),
-        0
-    );
+    assert_empty_dir(&dir.path().join("cache/tmp"));
     drop(first);
 }
 

@@ -6,7 +6,7 @@ use axum::{Json, extract::State, http::StatusCode};
 use futures_util::FutureExt;
 use neo_core::dto::{ErrorCode, Id, RefreshResponse};
 use neo_db::tasks::TaskRow;
-use neo_scanner::metadata::{FetchOutcome, fetch_and_store};
+use neo_scanner::metadata::FetchOutcome;
 use serde::Deserialize;
 use serde_json::json;
 
@@ -86,17 +86,21 @@ fn job(state: AppState, work_id: i64, force: bool) -> Job {
                 return Err(JobError("没有配置元数据来源".to_owned()));
             };
             let now = neo_db::now_ms();
-            let fetch = fetch_and_store(
-                state.db(),
-                meta.provider.as_ref(),
-                &meta.dirs,
-                work_id,
-                force,
-                now,
-            );
-            let outcome = tokio::select! {
-                outcome = fetch => outcome,
-                () = ctx.cancel.cancelled() => return Err(JobError("已取消".to_owned())),
+            let outcome = match meta
+                .dirs
+                .fetch_and_store_until(
+                    state.db(),
+                    meta.provider.as_ref(),
+                    work_id,
+                    force,
+                    now,
+                    ctx.cancel.cancelled(),
+                )
+                .await
+            {
+                Ok(Some(outcome)) => Ok(outcome),
+                Ok(None) => return Err(JobError("已取消".to_owned())),
+                Err(e) => Err(e),
             };
             match outcome {
                 Ok(FetchOutcome::Updated | FetchOutcome::ManualKept) => Ok(None),

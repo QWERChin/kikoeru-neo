@@ -8,8 +8,20 @@ use std::{sync::Arc, time::Duration};
 use axum::{Json, Router, extract::Query, http::StatusCode, routing::get};
 use common::*;
 use neo_scanner::metadata::{CoverDirs, DlsiteConfig, DlsiteProvider};
-use neo_server::scan::MetadataEnv;
+use neo_server::{http::AppState, scan::MetadataEnv};
 use serde_json::{Value, json};
+
+fn sample_jpeg() -> Vec<u8> {
+    let img = image::RgbImage::from_pixel(2, 2, image::Rgb([180, 60, 90]));
+    let mut out = Vec::new();
+    image::DynamicImage::ImageRgb8(img)
+        .write_to(
+            &mut std::io::Cursor::new(&mut out),
+            image::ImageFormat::Jpeg,
+        )
+        .unwrap();
+    out
+}
 
 async fn fake_dlsite() -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -42,7 +54,7 @@ async fn fake_dlsite() -> String {
             "/maniax/product/info/ajax",
             get(|| async { Json(json!({})) }),
         )
-        .route("/img/main.jpg", get(|| async { &b"jpeg"[..] }));
+        .route("/img/main.jpg", get(|| async { sample_jpeg() }));
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     base
 }
@@ -52,8 +64,10 @@ async fn setup() -> (App, String) {
     (app, token)
 }
 
-async fn setup_with_dirs() -> (App, String, CoverDirs) {
-    let base = fake_dlsite().await;
+async fn setup_with_dlsite(
+    base: String,
+    configure: impl FnOnce(AppState, &std::path::Path) -> AppState,
+) -> (App, String, CoverDirs) {
     let dirs = std::sync::Arc::new(std::sync::Mutex::new(None));
     let kept = dirs.clone();
     let app = app_with(move |state, dir| {
@@ -66,10 +80,11 @@ async fn setup_with_dirs() -> (App, String, CoverDirs) {
         .unwrap();
         let cover_dirs = CoverDirs::new(dir.join("covers"), dir.join("cache/tmp"));
         *kept.lock().unwrap() = Some(cover_dirs.clone());
-        state.with_metadata(MetadataEnv {
+        let state = state.with_metadata(MetadataEnv {
             provider: Arc::new(provider),
             dirs: cover_dirs,
-        })
+        });
+        configure(state, dir)
     })
     .await;
     app.user("admin", true).await;
@@ -80,17 +95,8 @@ async fn setup_with_dirs() -> (App, String, CoverDirs) {
     (app, token, dirs)
 }
 
-async fn finished(app: &App, token: &str, id: i64) -> Value {
-    for _ in 0..200 {
-        let (_, body) = app
-            .send(Req::get(&format!("/api/tasks/{id}")).token(token))
-            .await;
-        if !matches!(body["state"].as_str(), Some("queued" | "running")) {
-            return body;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    panic!("task {id} did not finish");
+async fn setup_with_dirs() -> (App, String, CoverDirs) {
+    setup_with_dlsite(fake_dlsite().await, |s, _| s).await
 }
 
 async fn title(app: &App, id: i64) -> (String, String) {
@@ -116,28 +122,26 @@ async fn refresh_respects_manual_metadata_unless_forced() {
         .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     assert_same_shape(&body, &sample_in("m4", "refresh-response.json"), "refresh");
-    let task = finished(&app, &token, body["task_id"].as_i64().unwrap()).await;
-    assert_eq!(task["state"], "done", "{task}");
+    app.wait_done(&token, &body["task_id"]).await;
     assert_eq!(title(&app, 1).await, ("hand made".into(), "manual".into()));
 
     let (_, body) = app
         .send(Req::post("/api/works/1/refresh?force=true").token(&token))
         .await;
-    let task = finished(&app, &token, body["task_id"].as_i64().unwrap()).await;
-    assert_eq!(task["state"], "done", "{task}");
+    app.wait_done(&token, &body["task_id"]).await;
     assert_eq!(
         title(&app, 1).await,
         ("Fetched RJ01000001".into(), "dlsite".into())
     );
     assert_eq!(
         std::fs::read(app.data_dir().join("covers/1.jpg")).unwrap(),
-        b"jpeg"
+        sample_jpeg()
     );
 
     let (_, body) = app
         .send(Req::post("/api/works/2/refresh").token(&token))
         .await;
-    let task = finished(&app, &token, body["task_id"].as_i64().unwrap()).await;
+    let task = app.wait_task(&token, &body["task_id"]).await;
     assert_eq!(task["state"], "failed");
     assert!(
         task["message"].as_str().unwrap().contains("DLsite"),
@@ -168,15 +172,8 @@ async fn a_scan_fetches_metadata_for_new_works() {
     let (app, token) = setup().await;
     std::fs::create_dir_all(app.library().join("RJ01000003")).unwrap();
     std::fs::write(app.library().join("RJ01000003/01.mp3"), b"audio").unwrap();
-    let (_, body) = app
-        .send(
-            Req::post("/api/admin/scan")
-                .token(&token)
-                .json(json!({"root": "lib"})),
-        )
-        .await;
-    let task = finished(&app, &token, body["task_ids"][0].as_i64().unwrap()).await;
-    assert_eq!(task["state"], "done", "{task}");
+    let (_, body) = app.start_scan(&token, "lib").await;
+    app.wait_done(&token, &body["task_ids"][0]).await;
     let (title, src): (String, String) =
         sqlx::query_as("SELECT title, metadata_src FROM works WHERE code = 'RJ01000003'")
             .fetch_one(&app.db.sqlite().unwrap().read)
@@ -197,28 +194,15 @@ async fn a_cover_that_could_not_be_put_back_is_not_served() {
     )
     .await;
     std::fs::write(app.data_dir().join("covers/1.jpg"), b"cover").unwrap();
-    let image = |app: &App| {
-        let token = token.clone();
-        let router = app.router.clone();
-        async move {
-            use tower::ServiceExt;
-            let request = axum::http::Request::get("/api/works/1/cover")
-                .header("authorization", format!("Bearer {token}"))
-                .extension(axum::extract::ConnectInfo(
-                    "192.0.2.10:1".parse::<std::net::SocketAddr>().unwrap(),
-                ))
-                .body(axum::body::Body::empty())
-                .unwrap();
-            let response = router.oneshot(request).await.unwrap();
-            response.headers()["content-type"]
-                .to_str()
-                .unwrap()
-                .to_owned()
-        }
+    let image = || async {
+        let (_, headers, _) = app
+            .send_raw(Req::get("/api/works/1/cover").token(&token))
+            .await;
+        headers["content-type"].to_str().unwrap().to_owned()
     };
-    assert_eq!(image(&app).await, "image/jpeg");
+    assert_eq!(image().await, "image/jpeg");
     dirs.lock.write().await.insert(1);
-    assert_eq!(image(&app).await, "image/svg+xml");
+    assert_eq!(image().await, "image/svg+xml");
 }
 
 #[tokio::test]
@@ -227,13 +211,7 @@ async fn a_scan_waiting_on_a_backup_can_be_cancelled() {
     std::fs::create_dir_all(app.library().join("RJ01000003")).unwrap();
     std::fs::write(app.library().join("RJ01000003/01.mp3"), b"audio").unwrap();
     let backup = neo_scanner::metadata::lock_covers(&dirs.covers).unwrap();
-    let (_, body) = app
-        .send(
-            Req::post("/api/admin/scan")
-                .token(&token)
-                .json(json!({"root": "lib"})),
-        )
-        .await;
+    let (_, body) = app.start_scan(&token, "lib").await;
     let id = body["task_ids"][0].as_i64().unwrap();
     // The work is found, then its cover waits for the backup.
     for _ in 0..200 {
@@ -251,7 +229,7 @@ async fn a_scan_waiting_on_a_backup_can_be_cancelled() {
         .send(Req::post(&format!("/api/tasks/{id}/cancel")).token(&token))
         .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
-    let task = finished(&app, &token, id).await;
+    let task = app.wait_task(&token, id).await;
     assert_eq!(task["state"], "cancelled", "{task}");
     drop(backup);
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -317,68 +295,50 @@ async fn new_works_get_metadata_while_the_listing_goes_on() {
     let asked = Arc::new(AtomicBool::new(false));
     let opened = Arc::new(AtomicBool::new(false));
     // A DLsite that notes the first question.
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}/", listener.local_addr().unwrap());
     let flag = asked.clone();
-    let dlsite = Router::new()
-        .route(
-            "/maniax/api/=/product.json",
-            get(
-                move |Query(q): Query<std::collections::HashMap<String, String>>| {
-                    flag.store(true, SeqCst);
-                    let code = q.get("workno").cloned().unwrap_or_default();
-                    async move { Json(json!([{ "product_name": format!("Fetched {code}") }])) }
-                },
-            ),
+    let base = format!(
+        "{}/",
+        spawn_router(
+            Router::new()
+                .route(
+                    "/maniax/api/=/product.json",
+                    get(
+                        move |Query(q): Query<std::collections::HashMap<String, String>>| {
+                            flag.store(true, SeqCst);
+                            let code = q.get("workno").cloned().unwrap_or_default();
+                            async move {
+                                Json(json!([{ "product_name": format!("Fetched {code}") }]))
+                            }
+                        },
+                    ),
+                )
+                .route(
+                    "/maniax/product/info/ajax",
+                    get(|| async { Json(json!({})) }),
+                ),
         )
-        .route(
-            "/maniax/product/info/ajax",
-            get(|| async { Json(json!({})) }),
-        );
-    tokio::spawn(async move { axum::serve(listener, dlsite).await.unwrap() });
+        .await
+    );
     let gate_opened = opened.clone();
-    let app = app_with(move |state, dir| {
-        let provider = DlsiteProvider::new(DlsiteConfig {
-            base: base.parse().unwrap(),
-            spacing: Duration::ZERO,
-            backoff: Duration::from_millis(1),
-            ..DlsiteConfig::default()
-        })
-        .unwrap();
-        state
-            .with_metadata(MetadataEnv {
-                provider: Arc::new(provider),
-                dirs: CoverDirs::new(dir.join("covers"), dir.join("cache/tmp")),
-            })
-            .with_storages(vec![(
-                "lib".to_owned(),
-                Arc::new(Gated {
-                    inner: neo_storage::LocalStorage::new(dir.join("library")),
-                    asked,
-                    opened: gate_opened,
-                }) as _,
-            )])
+    let (app, token, _) = setup_with_dlsite(base, move |state, dir| {
+        state.with_storages(vec![(
+            "lib".to_owned(),
+            Arc::new(Gated {
+                inner: neo_storage::LocalStorage::new(dir.join("library")),
+                asked,
+                opened: gate_opened,
+            }) as _,
+        )])
     })
     .await;
-    app.user("admin", true).await;
-    let token = app.login("admin").await;
-    app.exec("INSERT INTO roots (id, display_name) VALUES ('lib', 'Library')")
-        .await;
     for code in ["RJ01000001", "RJ01000002"] {
         std::fs::create_dir_all(app.library().join(code)).unwrap();
         std::fs::write(app.library().join(code).join("01.mp3"), b"audio").unwrap();
     }
 
-    let (status, body) = app
-        .send(
-            Req::post("/api/admin/scan")
-                .token(&token)
-                .json(json!({"root": "lib"})),
-        )
-        .await;
+    let (status, body) = app.start_scan(&token, "lib").await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
-    let task = finished(&app, &token, body["task_ids"][0].as_i64().unwrap()).await;
-    assert_eq!(task["state"], "done", "{task}");
+    let task = app.wait_done(&token, &body["task_ids"][0]).await;
     assert!(opened.load(SeqCst), "metadata waited for the whole listing");
     let result: String = sqlx::query_scalar("SELECT result FROM tasks WHERE id = ?")
         .bind(task["id"].as_i64().unwrap())
@@ -402,63 +362,46 @@ async fn new_works_get_metadata_while_the_listing_goes_on() {
 async fn the_task_shows_the_metadata_stage_after_the_listing() {
     use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
     let seen = Arc::new(AtomicBool::new(false));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}/", listener.local_addr().unwrap());
     let shown = seen.clone();
     // The second work's answer waits until the test has seen the stage.
-    let dlsite = Router::new()
-        .route(
-            "/maniax/api/=/product.json",
-            get(
-                move |Query(q): Query<std::collections::HashMap<String, String>>| {
-                    let shown = shown.clone();
-                    async move {
-                        let code = q.get("workno").cloned().unwrap_or_default();
-                        if code == "RJ01000002" {
-                            let deadline = std::time::Instant::now() + Duration::from_secs(10);
-                            while !shown.load(SeqCst) && std::time::Instant::now() < deadline {
-                                tokio::time::sleep(Duration::from_millis(10)).await;
+    let base = format!(
+        "{}/",
+        spawn_router(
+            Router::new()
+                .route(
+                    "/maniax/api/=/product.json",
+                    get(
+                        move |Query(q): Query<std::collections::HashMap<String, String>>| {
+                            let shown = shown.clone();
+                            async move {
+                                let code = q.get("workno").cloned().unwrap_or_default();
+                                if code == "RJ01000002" {
+                                    let deadline =
+                                        std::time::Instant::now() + Duration::from_secs(10);
+                                    while !shown.load(SeqCst)
+                                        && std::time::Instant::now() < deadline
+                                    {
+                                        tokio::time::sleep(Duration::from_millis(10)).await;
+                                    }
+                                }
+                                Json(json!([{ "product_name": format!("Fetched {code}") }]))
                             }
-                        }
-                        Json(json!([{ "product_name": format!("Fetched {code}") }]))
-                    }
-                },
-            ),
+                        },
+                    ),
+                )
+                .route(
+                    "/maniax/product/info/ajax",
+                    get(|| async { Json(json!({})) }),
+                ),
         )
-        .route(
-            "/maniax/product/info/ajax",
-            get(|| async { Json(json!({})) }),
-        );
-    tokio::spawn(async move { axum::serve(listener, dlsite).await.unwrap() });
-    let app = app_with(move |state, dir| {
-        let provider = DlsiteProvider::new(DlsiteConfig {
-            base: base.parse().unwrap(),
-            spacing: Duration::ZERO,
-            backoff: Duration::from_millis(1),
-            ..DlsiteConfig::default()
-        })
-        .unwrap();
-        state.with_metadata(MetadataEnv {
-            provider: Arc::new(provider),
-            dirs: CoverDirs::new(dir.join("covers"), dir.join("cache/tmp")),
-        })
-    })
-    .await;
-    app.user("admin", true).await;
-    let token = app.login("admin").await;
-    app.exec("INSERT INTO roots (id, display_name) VALUES ('lib', 'Library')")
-        .await;
+        .await
+    );
+    let (app, token, _) = setup_with_dlsite(base, |s, _| s).await;
     for code in ["RJ01000001", "RJ01000002"] {
         std::fs::create_dir_all(app.library().join(code)).unwrap();
         std::fs::write(app.library().join(code).join("01.mp3"), b"audio").unwrap();
     }
-    let (status, body) = app
-        .send(
-            Req::post("/api/admin/scan")
-                .token(&token)
-                .json(json!({"root": "lib"})),
-        )
-        .await;
+    let (status, body) = app.start_scan(&token, "lib").await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     let id = body["task_ids"][0].as_i64().unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
@@ -478,6 +421,5 @@ async fn the_task_shows_the_metadata_stage_after_the_listing() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     seen.store(true, SeqCst);
-    let task = finished(&app, &token, id).await;
-    assert_eq!(task["state"], "done", "{task}");
+    app.wait_done(&token, id).await;
 }

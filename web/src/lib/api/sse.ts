@@ -16,16 +16,26 @@ export class SseParser {
 	#buffer = '';
 	#event = '';
 	#data: string[] = [];
+	#skipLeadingLf = false;
 
 	push(chunk: string): SseEvent[] {
+		if (chunk.length === 0) return [];
+		if (this.#skipLeadingLf) {
+			this.#skipLeadingLf = false;
+			if (chunk[0] === '\n') chunk = chunk.slice(1);
+		}
 		this.#buffer += chunk;
 		const events: SseEvent[] = [];
 		let end: number;
 		while ((end = this.#lineEnd()) >= 0) {
 			const line = this.#buffer.slice(0, end);
-			// A CRLF pair is one line break, so skip both characters.
-			const width = this.#buffer[end] === '\r' && this.#buffer[end + 1] === '\n' ? 2 : 1;
-			this.#buffer = this.#buffer.slice(end + width);
+			const isCr = this.#buffer[end] === '\r';
+			// A CRLF pair is one line break, so skip both characters. For a CR
+			// at the end of a chunk, terminate the line now and ignore a leading
+			// LF in the next chunk so CR-delimited streams flush at EOF.
+			const isCrlf = isCr && this.#buffer[end + 1] === '\n';
+			if (isCr && end === this.#buffer.length - 1) this.#skipLeadingLf = true;
+			this.#buffer = this.#buffer.slice(end + (isCrlf ? 2 : 1));
 			const event = this.#line(line);
 			if (event) events.push(event);
 		}
@@ -34,10 +44,7 @@ export class SseParser {
 
 	#lineEnd(): number {
 		const match = /\r\n|\r|\n/.exec(this.#buffer);
-		if (!match) return -1;
-		// A lone CR at the end of the buffer may be the first half of CRLF.
-		if (match[0] === '\r' && match.index === this.#buffer.length - 1) return -1;
-		return match.index;
+		return match ? match.index : -1;
 	}
 
 	#line(line: string): SseEvent | null {

@@ -12,13 +12,7 @@
 //! relative to the directory opened before, which gives the same
 //! guarantees because a `RawPath` has no `..`.
 
-use std::{
-    ffi::OsStr,
-    fs::File,
-    os::unix::ffi::OsStrExt,
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::{ffi::OsStr, fs::File, os::unix::ffi::OsStrExt, sync::Arc};
 
 #[cfg(target_os = "linux")]
 use rustix::{fd::AsRawFd, fs::ResolveFlags};
@@ -28,7 +22,7 @@ use rustix::{
     io::Errno,
 };
 
-use crate::{Access, Entry, EntryKind, LocalFile, RawPath, Source, Storage, StorageError};
+use crate::{Entry, EntryKind, LocalFile, LocalStorage, RawPath, StorageError};
 
 /// No symlink anywhere in the path, and no way out of the root. Magic
 /// links under /proc are symlinks too, so NO_SYMLINKS covers them.
@@ -70,23 +64,7 @@ fn walk_beneath(root: &OwnedFd, rel: &RawPath, flags: OFlags) -> Result<OwnedFd,
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct LocalStorage {
-    root: PathBuf,
-}
-
 impl LocalStorage {
-    /// `root` must be absolute. It is not checked here, because a root that
-    /// is missing at startup (an unmounted disk) may appear later. The root
-    /// path itself is trusted config, so a symlink there is followed.
-    pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
-    }
-
-    pub fn root(&self) -> &Path {
-        &self.root
-    }
-
     fn open_root(&self) -> Result<OwnedFd, StorageError> {
         rfs::open(
             &self.root,
@@ -150,7 +128,7 @@ impl LocalStorage {
         }
     }
 
-    fn list_blocking(&self, dir: &RawPath) -> Result<Vec<Entry>, StorageError> {
+    pub(crate) fn list_blocking(&self, dir: &RawPath) -> Result<Vec<Entry>, StorageError> {
         let root = self.open_root()?;
         let fd = self.open_beneath(&root, dir, OFlags::DIRECTORY | OFlags::RDONLY)?;
         let mut reader = Dir::read_from(&fd).map_err(|e| self.errno(dir, e))?;
@@ -207,7 +185,7 @@ impl LocalStorage {
         ))
     }
 
-    fn stat_blocking(&self, rel: &RawPath) -> Result<Entry, StorageError> {
+    pub(crate) fn stat_blocking(&self, rel: &RawPath) -> Result<Entry, StorageError> {
         let root = self.open_root()?;
         let (Some(parent), Some(name)) = (rel.parent(), rel.file_name()) else {
             let stat = rfs::fstat(&root).map_err(|e| self.errno(rel, e))?;
@@ -220,7 +198,7 @@ impl LocalStorage {
     }
 
     #[cfg(target_os = "linux")]
-    fn file_blocking(&self, rel: &RawPath) -> Result<LocalFile, StorageError> {
+    pub(crate) fn file_blocking(&self, rel: &RawPath) -> Result<LocalFile, StorageError> {
         let root = self.open_root()?;
         // An O_PATH handle has no open-time side effects, which a FIFO or a
         // device would have, so the type is checked before reading.
@@ -252,7 +230,7 @@ impl LocalStorage {
     /// is opened non-blocking so that a FIFO swapped in meanwhile cannot
     /// hang the open. The open file must be the inode that was checked.
     #[cfg(not(target_os = "linux"))]
-    fn file_blocking(&self, rel: &RawPath) -> Result<LocalFile, StorageError> {
+    pub(crate) fn file_blocking(&self, rel: &RawPath) -> Result<LocalFile, StorageError> {
         self.file_by_walking(rel)
     }
 
@@ -293,42 +271,144 @@ impl LocalStorage {
         })
     }
 
-    async fn blocking<T: Send + 'static>(
+    pub(crate) fn walk_partial_blocking(
         &self,
-        f: impl FnOnce(&Self) -> Result<T, StorageError> + Send + 'static,
-    ) -> Result<T, StorageError> {
-        let this = self.clone();
-        tokio::task::spawn_blocking(move || f(&this))
-            .await
-            .map_err(|e| StorageError::Unavailable(format!("blocking task failed: {e}")))?
+        dir: &RawPath,
+    ) -> Result<crate::PartialWalk, StorageError> {
+        // Walk the whole directory tree inside one blocking call using
+        // relative `openat(..., O_NOFOLLOW)` handles along the active DFS
+        // path. Only ancestor frames stay on the stack, holding at most
+        // O(depth) file descriptors even on wide directories.
+        let root = self.open_root()?;
+        let root_dir = self.open_beneath(&root, dir, OFlags::DIRECTORY | OFlags::RDONLY)?;
+        drop(root);
+        let mut walk = crate::PartialWalk::default();
+        let mut stack: Vec<WalkFrame> = Vec::new();
+        if let Some(frame) = self.read_walk_frame(dir, RawPath::root(), root_dir, &mut walk)? {
+            stack.push(frame);
+        }
+        while let Some(frame) = stack.last_mut() {
+            let Some(child_name) = frame.subdirs.pop() else {
+                stack.pop();
+                continue;
+            };
+            let child_rel = frame
+                .rel
+                .join(&child_name)
+                .expect("child directory name was validated when listed");
+            let open_result = rfs::openat(
+                &frame.fd,
+                OsStr::from_bytes(&child_name),
+                OFlags::DIRECTORY | OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            );
+            // Drop the parent descriptor as soon as its last child is opened.
+            if frame.subdirs.is_empty() {
+                stack.pop();
+            }
+            let child_fd = match open_result {
+                Ok(fd) => fd,
+                Err(e) => {
+                    let child_full = dir.join_path(&child_rel);
+                    let err = match self.errno(&child_full, e) {
+                        StorageError::NotFound => StorageError::Unavailable(format!(
+                            "{} changed during the walk",
+                            child_full.to_string_lossy()
+                        )),
+                        other => other,
+                    };
+                    walk.failed.push((child_rel, err));
+                    continue;
+                }
+            };
+            if let Some(child_frame) = self.read_walk_frame(dir, child_rel, child_fd, &mut walk)? {
+                stack.push(child_frame);
+            }
+        }
+        Ok(walk)
+    }
+
+    fn read_walk_frame(
+        &self,
+        dir: &RawPath,
+        rel: RawPath,
+        fd: OwnedFd,
+        walk: &mut crate::PartialWalk,
+    ) -> Result<Option<WalkFrame>, StorageError> {
+        let full = dir.join_path(&rel);
+        let mut entries = Vec::new();
+        let mut read_err = None;
+        {
+            let mut reader = match Dir::read_from(&fd) {
+                Ok(r) => r,
+                Err(e) => {
+                    let err = self.errno(&full, e);
+                    if rel.is_root() {
+                        return Err(err);
+                    }
+                    walk.failed.push((rel, err));
+                    return Ok(None);
+                }
+            };
+            while let Some(item) = reader.read() {
+                let item = match item {
+                    Ok(item) => item,
+                    Err(e) => {
+                        read_err = Some(self.errno(&full, e));
+                        break;
+                    }
+                };
+                let name = item.file_name().to_bytes();
+                if name == b"." || name == b".." {
+                    continue;
+                }
+                let stat = match rfs::statat(&fd, item.file_name(), AtFlags::SYMLINK_NOFOLLOW) {
+                    Ok(stat) => stat,
+                    Err(e) => {
+                        read_err = Some(StorageError::Unavailable(format!(
+                            "{}/{}: {e}",
+                            full.to_string_lossy(),
+                            String::from_utf8_lossy(name)
+                        )));
+                        break;
+                    }
+                };
+                entries.push(entry(name.to_vec(), &stat));
+            }
+        }
+        if let Some(err) = read_err {
+            if rel.is_root() {
+                return Err(err);
+            }
+            walk.failed.push((rel, err));
+            return Ok(None);
+        }
+        if full.is_root() && entries.is_empty() {
+            return Err(self.empty_root());
+        }
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        let mut subdirs = Vec::new();
+        for item in entries {
+            let path = rel
+                .join(&item.name)
+                .map_err(|e| StorageError::Upstream(format!("bad name in listing: {e}")))?;
+            if item.kind == EntryKind::Dir {
+                subdirs.push(item.name.clone());
+            }
+            walk.entries.push(crate::WalkEntry { path, entry: item });
+        }
+        if subdirs.is_empty() {
+            return Ok(None);
+        }
+        subdirs.reverse();
+        Ok(Some(WalkFrame { rel, fd, subdirs }))
     }
 }
 
-#[async_trait::async_trait]
-impl Storage for LocalStorage {
-    async fn list(&self, dir: &RawPath) -> Result<Vec<Entry>, StorageError> {
-        let dir = dir.clone();
-        self.blocking(move |s| s.list_blocking(&dir)).await
-    }
-
-    async fn stat(&self, path: &RawPath) -> Result<Entry, StorageError> {
-        let path = path.clone();
-        self.blocking(move |s| s.stat_blocking(&path)).await
-    }
-
-    async fn source(&self, path: &RawPath) -> Result<Source, StorageError> {
-        let path = path.clone();
-        self.blocking(move |s| s.file_blocking(&path))
-            .await
-            .map(Source::LocalFile)
-    }
-
-    async fn access(&self, path: &RawPath) -> Result<Access, StorageError> {
-        let path = path.clone();
-        self.blocking(move |s| s.file_blocking(&path))
-            .await
-            .map(Access::ServeLocal)
-    }
+struct WalkFrame {
+    rel: RawPath,
+    fd: OwnedFd,
+    subdirs: Vec<Vec<u8>>,
 }
 
 fn entry(name: Vec<u8>, stat: &Stat) -> Entry {
@@ -501,5 +581,36 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    #[test]
+    fn walk_partial_handles_wide_directory_trees_with_bounded_fds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        let work = root.join("w");
+        std::fs::create_dir_all(&work).unwrap();
+        // Exceeds the standard 1024 RLIMIT_NOFILE soft limit so an O(width)
+        // fd implementation would fail with EMFILE.
+        const SUBDIRS: usize = 1200;
+        for i in 0..SUBDIRS {
+            let sub = work.join(format!("d{i:04}"));
+            std::fs::create_dir(&sub).unwrap();
+            std::fs::write(sub.join("a.mp3"), b"x").unwrap();
+        }
+        let storage = LocalStorage::new(&root);
+        let walk = storage
+            .walk_partial_blocking(&RawPath::new("w").unwrap())
+            .unwrap();
+        assert!(walk.failed.is_empty(), "{:?}", walk.failed);
+        assert_eq!(walk.entries.len(), SUBDIRS * 2);
+        // Top-level directories come first in sorted order, followed by each
+        // directory's child file in DFS order.
+        assert_eq!(walk.entries[0].path.as_bytes(), b"d0000");
+        assert_eq!(walk.entries[SUBDIRS - 1].path.as_bytes(), b"d1199");
+        assert_eq!(walk.entries[SUBDIRS].path.as_bytes(), b"d0000/a.mp3");
+        assert_eq!(
+            walk.entries[SUBDIRS * 2 - 1].path.as_bytes(),
+            b"d1199/a.mp3"
+        );
     }
 }

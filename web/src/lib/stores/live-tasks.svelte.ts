@@ -69,14 +69,25 @@ export class LiveTasks {
 		};
 		const pollOnly = this.#streaming.size >= MAX_LIVE_STREAMS;
 		if (!pollOnly) this.#streaming.add(id);
-		const watch = this.#deps.watch(id, {
+		let watch: TaskWatch | undefined;
+		const isCurrent = () => watch === undefined || this.#watches.get(id) === watch;
+		watch = this.#deps.watch(id, {
 			pollOnly,
 			onSnapshot: (s) => {
+				if (!isCurrent()) return;
 				update({ snapshot: s });
 				if (isTerminal(s.state)) update({ cancelling: false });
 			},
-			onMode: (mode) => update({ mode }),
-			onError: (e) => update({ error: e.message })
+			onMode: (mode) => {
+				if (!isCurrent()) return;
+				// Falling back to polling (or closing) frees this SSE connection slot.
+				if (mode === 'polling' || mode === 'closed') this.#streaming.delete(id);
+				update({ mode });
+			},
+			onError: (e) => {
+				if (!isCurrent()) return;
+				update({ error: e.message });
+			}
 		});
 		this.#watches.set(id, watch);
 		void watch.finished.then((last) => {

@@ -1,11 +1,13 @@
 //! Runs the real ffmpeg and ffprobe on generated audio.
 
+mod common;
+
 use std::{
     path::{Path, PathBuf},
-    process::Command,
     time::Duration,
 };
 
+use common::{assert_empty_dir, cache_key, ffmpeg_lavfi};
 use neo_media::{
     AAC_PARAMS, CacheKey, Input, Job, MediaError, Tools, TranscodeCache, probe, transcode_aac,
 };
@@ -13,35 +15,16 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 fn sine(dir: &Path, name: &str, seconds: u32) -> PathBuf {
-    let path = dir.join(name);
-    let status = Command::new("ffmpeg")
-        .args([
-            "-nostdin",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-f",
-            "lavfi",
-            "-i",
-        ])
-        .arg(format!("sine=frequency=440:duration={seconds}"))
-        .arg("-y")
-        .arg(&path)
-        .status()
-        .expect("ffmpeg must be on PATH for these tests");
-    assert!(status.success());
-    path
+    ffmpeg_lavfi(
+        dir,
+        name,
+        &[&format!("sine=frequency=440:duration={seconds}")],
+        &[],
+    )
 }
 
 fn key(size: u64) -> CacheKey {
-    CacheKey {
-        root_id: "local".into(),
-        source_version: 0,
-        path: b"RJ01/wav/01.wav".to_vec(),
-        size,
-        mtime: Some(1_700_000_000_000),
-        params: AAC_PARAMS,
-    }
+    cache_key(b"RJ01/wav/01.wav", size, AAC_PARAMS)
 }
 
 fn job<'a>(input: &'a Input, key: &'a CacheKey) -> Job<'a> {
@@ -118,12 +101,7 @@ async fn transcode_publishes_a_verified_aac_file() {
     .await
     .unwrap();
     assert_eq!(out.audio.unwrap().codec, "aac");
-    assert_eq!(
-        std::fs::read_dir(dir.path().join("cache/tmp"))
-            .unwrap()
-            .count(),
-        0
-    );
+    assert_empty_dir(&dir.path().join("cache/tmp"));
     assert!(cache.lookup(&key).unwrap().is_some());
 }
 
@@ -148,12 +126,7 @@ async fn a_source_that_changed_meanwhile_is_not_published() {
     .unwrap_err();
     assert!(matches!(error, MediaError::SourceChanged), "{error:?}");
     assert!(cache.lookup(&key).unwrap().is_none());
-    assert_eq!(
-        std::fs::read_dir(dir.path().join("cache/tmp"))
-            .unwrap()
-            .count(),
-        0
-    );
+    assert_empty_dir(&dir.path().join("cache/tmp"));
 }
 
 #[tokio::test]
@@ -177,12 +150,7 @@ async fn a_failed_transcode_leaves_nothing_behind() {
     .unwrap_err();
     assert!(matches!(error, MediaError::Failed { .. }), "{error:?}");
     assert!(cache.lookup(&key).unwrap().is_none());
-    assert_eq!(
-        std::fs::read_dir(dir.path().join("cache/tmp"))
-            .unwrap()
-            .count(),
-        0
-    );
+    assert_empty_dir(&dir.path().join("cache/tmp"));
 }
 
 /// A FIFO with no writer keeps ffmpeg blocked on its input forever, which
@@ -226,12 +194,7 @@ async fn cancelling_terminates_ffmpeg_and_removes_the_temporary_file() {
         "{:?}",
         started.elapsed()
     );
-    assert_eq!(
-        std::fs::read_dir(dir.path().join("cache/tmp"))
-            .unwrap()
-            .count(),
-        0
-    );
+    assert_empty_dir(&dir.path().join("cache/tmp"));
 }
 
 #[tokio::test]

@@ -60,11 +60,15 @@ impl CacheKey {
             }
             None => hasher.update([0]),
         }
-        hasher
-            .finalize()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect()
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let digest = hasher.finalize();
+        let mut out = [0u8; 64];
+        for (i, &b) in digest.iter().enumerate() {
+            out[i * 2] = HEX[(b >> 4) as usize];
+            out[i * 2 + 1] = HEX[(b & 0x0f) as usize];
+        }
+        // SAFETY: `HEX` contains only ASCII bytes.
+        unsafe { String::from_utf8_unchecked(out.to_vec()) }
     }
 
     /// An HLS result is a directory of a playlist and its segments, the

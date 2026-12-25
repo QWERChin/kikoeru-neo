@@ -38,10 +38,14 @@ impl Db {
             path: path.display().to_string(),
             error,
         };
+        // 8 MiB max page cache per connection and in-memory temp B-trees avoid
+        // repeated page-cache misses and temp-file I/O without changing durability.
         let base = SqliteConnectOptions::new()
             .filename(path)
             .foreign_keys(true)
-            .busy_timeout(BUSY_TIMEOUT);
+            .busy_timeout(BUSY_TIMEOUT)
+            .pragma("cache_size", "-8192")
+            .pragma("temp_store", "MEMORY");
         let write = SqlitePoolOptions::new()
             .max_connections(1)
             .connect_with(
@@ -84,9 +88,5 @@ impl Db {
 
 // The single writer and the cleanup checkpoint already order SQLite commits.
 async fn lock_stored_roots(_tx: &mut Tx<'_>) -> sqlx::Result<()> {
-    Ok(())
-}
-
-async fn prepare_root_cleanup(_tx: &mut Tx<'_>) -> sqlx::Result<()> {
     Ok(())
 }

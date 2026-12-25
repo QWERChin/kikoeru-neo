@@ -4,7 +4,8 @@
 import loudnessSample from '../../../../contract/loudness/loudness.json';
 import loudnessProcessing from '../../../../contract/loudness/loudness-processing.json';
 import type { ApiRequest, ApiResponse } from './transport';
-import type { ErrorCode, ErrorResponse, Loudness, TaskSnapshot, TrackItem, UserSettings } from './types';
+import type { Loudness, TaskSnapshot, TrackItem, UserSettings } from './types';
+import { mockError as errorResponse } from './mock-catalog';
 
 /** Polls of a mock analysis task that answer `running` before it is done. */
 export const MOCK_ANALYSIS_RUNNING_POLLS = 2;
@@ -34,10 +35,6 @@ const measured = new Set<number>();
 const analyses = new Map<number, { trackId: number; polls: number }>();
 // Far from the transcode tasks (from 88) and the scan tasks (from 10000).
 let nextTaskId = 5000;
-
-function errorResponse(status: number, code: ErrorCode, message: string): ApiResponse {
-	return { status, body: { error: { code, message } } satisfies ErrorResponse };
-}
 
 function isMeasured(trackId: number): boolean {
 	return trackId % TRACK_ID_STRIDE === MEASURED_SAMPLE_TRACK || measured.has(trackId);

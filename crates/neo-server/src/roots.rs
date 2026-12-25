@@ -474,15 +474,9 @@ pub fn build_storage_with(
             list_concurrency,
             link_rate,
         } => {
-            let from_file;
             let password = match password {
-                Some(password) => password,
-                None => {
-                    from_file = fs::read_to_string(password_file)
-                        .with_context(|| format!("cannot read the password file of root {id}"))?;
-                    // A trailing newline is how most secret files end.
-                    from_file.trim_end_matches(['\r', '\n'])
-                }
+                Some(password) => password.to_owned(),
+                None => read_password(id, password_file)?,
             };
             let mut client_config =
                 openlist_client::Config::new(url.clone(), username.clone(), password);

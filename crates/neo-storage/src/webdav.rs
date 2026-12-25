@@ -1,17 +1,14 @@
 //! The webdav backend: a thin adapter over `webdav-client`
 //! (book/src/storage.md, "webdav").
 
-use std::{
-    sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::sync::Arc;
 
 use futures_util::StreamExt;
 use webdav_client::{Client, Entry as DavEntry, ErrorKind};
 
 use crate::{
     Access, Entry, EntryKind, RawPath, RemoteFile, RemoteOpen, RemoteResponse, Source, Storage,
-    StorageError,
+    StorageError, open_remote_file, remote_rel, unix_ms, with_file_name,
 };
 
 #[derive(Debug, Clone)]
@@ -46,15 +43,7 @@ impl WebDavStorage {
         if rel.is_root() {
             return Ok(self.base.clone());
         }
-        // WebDAV names are text. A raw path that is not UTF-8 cannot have
-        // come from a listing.
-        let rel = std::str::from_utf8(rel.as_bytes())
-            .map_err(|_| StorageError::Upstream("not a UTF-8 path".into()))?;
-        // RawPath allows the byte because it is a Shift_JIS trail byte on
-        // local disks, but a server may read it as a separator.
-        if rel.contains('\\') {
-            return Err(StorageError::Upstream("backslash in a WebDAV path".into()));
-        }
+        let rel = remote_rel(rel, "a WebDAV")?;
         Ok(format!("{}/{rel}", self.base))
     }
 
@@ -86,19 +75,14 @@ impl WebDavStorage {
     }
 
     async fn remote(&self, rel: &RawPath) -> Result<RemoteFile, StorageError> {
-        let entry = self.stat(rel).await?;
-        if entry.kind != EntryKind::File {
-            return Err(StorageError::NotFound);
-        }
-        Ok(RemoteFile {
-            size: entry.size,
-            mtime_ms: entry.mtime_ms,
-            opener: Arc::new(WebDavFile {
+        open_remote_file(self, rel, || {
+            Ok(Arc::new(WebDavFile {
                 path: self.full_path(rel)?,
                 storage: self.clone(),
                 rel: rel.clone(),
-            }),
+            }))
         })
+        .await
     }
 }
 
@@ -114,12 +98,6 @@ fn convert(entry: &DavEntry) -> Entry {
         mtime_ms: entry.modified.and_then(unix_ms),
         etag: entry.etag.clone(),
     }
-}
-
-fn unix_ms(time: SystemTime) -> Option<i64> {
-    time.duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|d| i64::try_from(d.as_millis()).ok())
 }
 
 #[async_trait::async_trait]
@@ -148,11 +126,7 @@ impl Storage for WebDavStorage {
             Ok(entry) => entry,
             Err(e) => return Err(self.error(path, &e).await),
         };
-        let mut entry = convert(&entry);
-        if let Some(name) = path.file_name() {
-            entry.name = name.to_vec();
-        }
-        Ok(entry)
+        Ok(with_file_name(convert(&entry), path))
     }
 
     async fn source(&self, path: &RawPath) -> Result<Source, StorageError> {

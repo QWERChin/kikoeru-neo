@@ -1,27 +1,18 @@
 import { expect, test, type Page } from '@playwright/test';
+import { mockRequests, signIn as login } from './helpers';
 
 // Downloads from the work detail page. 示例作品一 (work 12) resumes in
 // mp3/SE有, so that folder is open when the page loads. The dev server
 // answers the download endpoints with attachments, like the server.
 
 async function signIn(page: Page) {
-	await page.goto('/login');
-	await page.getByRole('textbox', { name: '用户名' }).fill('admin');
-	await page.getByLabel('密码').fill('any password');
-	await page.getByRole('button', { name: '登录' }).click();
-	await expect(page.getByRole('heading', { name: '资料库', level: 1 })).toBeVisible();
+	await login(page);
 	await page.goto('/works/12');
 	await expect(page.getByRole('heading', { name: '曲目' })).toBeVisible();
 }
 
 // The mock answers inside the page, so its own counter stands in for the network log.
-const mediaTokenRequests = (page: Page) =>
-	page.evaluate(
-		() =>
-			(globalThis as { __kikoeruMockRequests?: Record<string, number> }).__kikoeruMockRequests?.[
-				'POST /auth/media-token'
-			] ?? 0
-	);
+const mediaTokenRequests = (page: Page) => mockRequests(page, 'POST /auth/media-token');
 
 async function download(page: Page, button: string) {
 	const [file] = await Promise.all([page.waitForEvent('download'), page.getByRole('button', { name: button }).click()]);

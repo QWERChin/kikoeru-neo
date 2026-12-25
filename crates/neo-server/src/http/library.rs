@@ -48,6 +48,7 @@ pub async fn put_review(
     let valid = review::validate(&body).map_err(|e| {
         HttpError::invalid_request(match e {
             InputError::Rating => "评分要是 1 到 5 的整数".to_owned(),
+            InputError::NulByte => "短评不能包含空字符".to_owned(),
             InputError::TooLong => format!("短评最多 {MAX_TEXT_CHARS} 个字"),
             InputError::Empty => "评分和短评不能都为空，要清除请用 DELETE".to_owned(),
         })

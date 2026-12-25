@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { memoryStorage, throwingStorage as throwing } from '../test/storage';
 import {
 	DEFAULT_FLOAT_PREFS,
 	floatLines,
@@ -69,15 +70,6 @@ describe('positionAfterDrag', () => {
 	});
 });
 
-function memoryStorage(initial: Record<string, string> = {}) {
-	const data = new Map(Object.entries(initial));
-	return {
-		getItem: (key: string) => data.get(key) ?? null,
-		setItem: (key: string, value: string) => void data.set(key, value),
-		data
-	};
-}
-
 describe('float preferences', () => {
 	it('starts switched on in the bottom right corner', () => {
 		expect(readFloatPrefs(memoryStorage())).toEqual(DEFAULT_FLOAT_PREFS);
@@ -96,14 +88,6 @@ describe('float preferences', () => {
 		expect(readFloatPrefs(memoryStorage({ [key]: '{"on":"yes","x":2,"y":-1}' }))).toEqual(
 			DEFAULT_FLOAT_PREFS
 		);
-		const throwing = {
-			getItem: () => {
-				throw new Error('blocked');
-			},
-			setItem: () => {
-				throw new Error('blocked');
-			}
-		};
 		expect(readFloatPrefs(throwing)).toEqual(DEFAULT_FLOAT_PREFS);
 		expect(() => writeFloatPrefs(DEFAULT_FLOAT_PREFS, throwing)).not.toThrow();
 	});

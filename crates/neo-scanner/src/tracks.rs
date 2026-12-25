@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 
 use neo_db::{
     Db, Tx,
-    scan::{self, CopyRow, ListedFile},
+    scan::{self, CopyRow, ListedFile, NewTrack},
 };
 use neo_storage::{Entry, EntryKind, PartialWalk, StorageError};
 use serde_json::Value;
@@ -68,14 +68,43 @@ pub async fn list_location(root: &Root<'_>, location: &Present, stored: Option<&
     }
 }
 
+struct ChangedEntry {
+    id: i64,
+    display: String,
+    sort_key: String,
+    kind: &'static str,
+    size: Option<i64>,
+    mtime: Option<i64>,
+}
+
+struct NewEntry<'a> {
+    rel: &'a [u8],
+    display: String,
+    sort_key: String,
+    kind: &'static str,
+    size: Option<i64>,
+    mtime: Option<i64>,
+}
+
+enum ProbeSlot {
+    Existing(i64),
+    New(usize),
+}
+
 /// Writes readable subtrees in one transaction, leaving failed paths and
-/// their descendants untouched. Only a full listing counts as synced for
-/// matching imported progress.
+/// their descendants untouched. Completely unchanged complete locations
+/// defer their `listed_at` refresh into `pending_touches` so rescans avoid
+/// opening one write transaction per unchanged work.
+#[allow(clippy::too_many_arguments)]
 pub async fn apply_listing(
     db: &Db,
     root: &Root<'_>,
     location: &Present,
     listing: Listing,
+    prefetched_tracks: Option<Vec<scan::TrackRow>>,
+    stored_digest: Option<&str>,
+    was_listed: bool,
+    pending_touches: &mut Vec<i64>,
     now: i64,
     observer: &dyn Observer,
     summary: &mut Summary,
@@ -100,20 +129,25 @@ pub async fn apply_listing(
         }
     }
     let protected = |path: &[u8]| {
-        walk.failed.iter().any(|(failed, _)| {
-            path.strip_prefix(failed.as_bytes())
-                .is_some_and(|rest| rest.is_empty() || rest.starts_with(b"/"))
-        })
+        !walk.failed.is_empty()
+            && walk.failed.iter().any(|(failed, _)| {
+                path.strip_prefix(failed.as_bytes())
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(b"/"))
+            })
     };
-    let top: Vec<Entry> = walk
+    let top: Vec<&Entry> = walk
         .entries
         .iter()
         .filter(|item| !item.path.as_bytes().contains(&b'/'))
-        .map(|item| item.entry.clone())
+        .map(|item| &item.entry)
         .collect();
-    let digest = listing_digest(&top);
-    let existing: HashMap<Vec<u8>, Existing> = scan::location_tracks(db, location.location_id)
-        .await?
+    let digest = listing_digest_refs(&top);
+    let existing_rows = match prefetched_tracks {
+        Some(rows) => rows,
+        None if location.is_new_location => Vec::new(),
+        None => scan::location_tracks(db, location.location_id).await?,
+    };
+    let existing: HashMap<Vec<u8>, Existing> = existing_rows
         .into_iter()
         .map(|r| {
             (
@@ -128,13 +162,15 @@ pub async fn apply_listing(
             )
         })
         .collect();
-    let durations = legacy_durations(db, location.work_id).await?;
 
-    let mut seen = HashSet::new();
-    let mut probe_ids = Vec::new();
-    let mut tx = db.begin().await?;
-    for item in walk.entries {
-        if protected(item.path.as_bytes()) {
+    let mut seen: HashSet<&[u8]> = HashSet::with_capacity(walk.entries.len());
+    let mut probe_slots: Vec<ProbeSlot> = Vec::new();
+    let mut changed: Vec<ChangedEntry> = Vec::new();
+    let mut restored: Vec<i64> = Vec::new();
+    let mut new_entries: Vec<NewEntry<'_>> = Vec::new();
+    for item in &walk.entries {
+        let rel = item.path.as_bytes();
+        if protected(rel) {
             continue;
         }
         match item.entry.kind {
@@ -149,15 +185,14 @@ pub async fn apply_listing(
                         "special file"
                     },
                     location.display,
-                    names::display_text(item.path.as_bytes())
+                    names::display_text(rel)
                 ));
                 continue;
             }
         }
-        let rel = item.path.as_bytes();
         // OpenList can list one name twice. The first entry wins; a second
         // insert would break the location's unique path and fail the scan.
-        if !seen.insert(rel.to_vec()) {
+        if !seen.insert(rel) {
             summary.log(format!(
                 "listed twice, kept the first: {}/{}",
                 location.display,
@@ -165,62 +200,126 @@ pub async fn apply_listing(
             ));
             continue;
         }
-        let display = names::display_text(rel);
-        let sort_key = names::sort_key(&display);
-        let kind = Kind::of(&display);
-        let kind_str = kind.as_str();
         let size = item.entry.size.and_then(|s| i64::try_from(s).ok());
         let mtime = item.entry.mtime_ms;
-        let probe = root.probe_after_scan && matches!(kind, Kind::Audio | Kind::Video);
-        let file = ListedFile {
-            display: &display,
-            sort_key: &sort_key,
-            kind: kind_str,
-            size,
-            mtime,
-        };
         match existing.get(rel) {
-            Some(old) if old.size != size || old.mtime != mtime => {
-                scan::update_changed_track(&mut tx, old.id, file).await?;
-                summary.tracks_changed += 1;
-                if probe {
-                    probe_ids.push(old.id);
-                }
-            }
-            Some(old) => {
+            Some(old) if old.size == size && old.mtime == mtime => {
                 if old.missing {
-                    scan::restore_track(&mut tx, old.id).await?;
+                    restored.push(old.id);
                     summary.tracks_restored += 1;
                 }
                 // Relocation clears the listing digest. A NULL probe alone
                 // can also mean ffprobe failed on an unchanged file.
-                if probe && reprobe && !old.probed {
-                    probe_ids.push(old.id);
+                if root.probe_after_scan
+                    && reprobe
+                    && !old.probed
+                    && matches!(Kind::of_bytes(rel), Kind::Audio | Kind::Video)
+                {
+                    probe_slots.push(ProbeSlot::Existing(old.id));
+                }
+            }
+            Some(old) => {
+                let display = names::display_text(rel);
+                let sort_key = names::sort_key(&display);
+                let kind = Kind::of(&display);
+                let probe = root.probe_after_scan && matches!(kind, Kind::Audio | Kind::Video);
+                changed.push(ChangedEntry {
+                    id: old.id,
+                    display,
+                    sort_key,
+                    kind: kind.as_str(),
+                    size,
+                    mtime,
+                });
+                summary.tracks_changed += 1;
+                if probe {
+                    probe_slots.push(ProbeSlot::Existing(old.id));
                 }
             }
             None => {
-                let imported = durations.get(&display).copied();
-                let id = scan::insert_track(
-                    &mut tx,
-                    location.work_id,
-                    location.location_id,
+                let display = names::display_text(rel);
+                let sort_key = names::sort_key(&display);
+                let kind = Kind::of(&display);
+                let probe = root.probe_after_scan && matches!(kind, Kind::Audio | Kind::Video);
+                let idx = new_entries.len();
+                new_entries.push(NewEntry {
                     rel,
-                    file,
-                    imported,
-                )
-                .await?;
+                    display,
+                    sort_key,
+                    kind: kind.as_str(),
+                    size,
+                    mtime,
+                });
                 summary.tracks_new += 1;
                 if probe {
-                    probe_ids.push(id);
+                    probe_slots.push(ProbeSlot::New(idx));
                 }
             }
         }
     }
+    let mut missing_ids: Vec<i64> = Vec::new();
     for (rel, old) in &existing {
-        if !old.missing && !seen.contains(rel) && !protected(rel) {
-            scan::mark_track_missing(&mut tx, old.id, now).await?;
+        if !old.missing && !seen.contains(rel.as_slice()) && !protected(rel) {
+            missing_ids.push(old.id);
             summary.tracks_missing += 1;
         }
+    }
+
+    let no_track_changes = changed.is_empty()
+        && restored.is_empty()
+        && new_entries.is_empty()
+        && missing_ids.is_empty();
+    if no_track_changes
+        && probe_slots.is_empty()
+        && complete
+        && was_listed
+        && stored_digest == Some(digest.as_str())
+    {
+        pending_touches.push(location.location_id);
+        return Ok(true);
+    }
+
+    let durations = if !new_entries.is_empty() && !location.is_new_work {
+        legacy_durations(db, location.work_id).await?
+    } else {
+        HashMap::new()
+    };
+
+    let mut tx = db.begin().await?;
+    for c in &changed {
+        let file = ListedFile {
+            display: &c.display,
+            sort_key: &c.sort_key,
+            kind: c.kind,
+            size: c.size,
+            mtime: c.mtime,
+        };
+        scan::update_changed_track(&mut tx, c.id, file).await?;
+    }
+    for &id in &restored {
+        scan::restore_track(&mut tx, id).await?;
+    }
+    let new_ids = if new_entries.is_empty() {
+        Vec::new()
+    } else {
+        let batch: Vec<NewTrack<'_>> = new_entries
+            .iter()
+            .map(|e| NewTrack {
+                rel_path: e.rel,
+                file: ListedFile {
+                    display: &e.display,
+                    sort_key: &e.sort_key,
+                    kind: e.kind,
+                    size: e.size,
+                    mtime: e.mtime,
+                },
+                imported_duration_ms: durations.get(&e.display).copied(),
+            })
+            .collect();
+        scan::insert_tracks_batch(&mut tx, location.work_id, location.location_id, &batch).await?
+    };
+    for &id in &missing_ids {
+        scan::mark_track_missing(&mut tx, id, now).await?;
     }
     // Keep pending re-probes until a complete walk, even if readable siblings
     // with failed probes are requeued meanwhile. An empty marker only forces
@@ -240,7 +339,14 @@ pub async fn apply_listing(
     )
     .await?;
     tx.commit().await?;
-    if !probe_ids.is_empty() {
+    if !probe_slots.is_empty() {
+        let probe_ids: Vec<i64> = probe_slots
+            .into_iter()
+            .map(|slot| match slot {
+                ProbeSlot::Existing(id) => id,
+                ProbeSlot::New(idx) => new_ids[idx],
+            })
+            .collect();
         observer.probe(&probe_ids);
         summary.probe.extend(probe_ids);
     }
@@ -266,7 +372,12 @@ fn not_listed(
 /// stands in for its contents, so a change deep inside a work is seen only
 /// when the backend updates the times of the directories above it.
 pub(crate) fn listing_digest(entries: &[Entry]) -> String {
-    let mut sorted: Vec<&Entry> = entries.iter().collect();
+    let refs: Vec<&Entry> = entries.iter().collect();
+    listing_digest_refs(&refs)
+}
+
+fn listing_digest_refs(entries: &[&Entry]) -> String {
+    let mut sorted: Vec<&Entry> = entries.to_vec();
     sorted.sort_by(|a, b| a.name.cmp(&b.name));
     let mut hasher = Sha256::new();
     for entry in sorted {
@@ -275,11 +386,17 @@ pub(crate) fn listing_digest(entries: &[Entry]) -> String {
         hasher.update([entry.kind as u8]);
         // A leading flag keeps "unknown" apart from every real value.
         match entry.size {
-            Some(size) => hasher.update([&[1u8][..], &size.to_le_bytes()].concat()),
+            Some(size) => {
+                hasher.update([1u8]);
+                hasher.update(size.to_le_bytes());
+            }
             None => hasher.update([0u8]),
         }
         match entry.mtime_ms {
-            Some(mtime) => hasher.update([&[1u8][..], &mtime.to_le_bytes()].concat()),
+            Some(mtime) => {
+                hasher.update([1u8]);
+                hasher.update(mtime.to_le_bytes());
+            }
             None => hasher.update([0u8]),
         }
         // Only WebDAV entries carry an ETag. Without one nothing is added,
@@ -289,7 +406,14 @@ pub(crate) fn listing_digest(entries: &[Entry]) -> String {
             hasher.update(etag.as_bytes());
         }
     }
-    format!("{:x}", hasher.finalize())
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let digest = hasher.finalize();
+    let mut out = [0u8; 64];
+    for (i, &b) in digest.iter().enumerate() {
+        out[i * 2] = HEX[(b >> 4) as usize];
+        out[i * 2 + 1] = HEX[(b & 0x0f) as usize];
+    }
+    std::str::from_utf8(&out).expect("hex is ASCII").to_owned()
 }
 
 /// The import keeps the old server's durations in `extra.legacy_durations`,
@@ -306,11 +430,11 @@ async fn legacy_durations(db: &Db, work_id: i64) -> Result<HashMap<String, i64>,
         .into_iter()
         .filter_map(|(path, secs)| {
             let secs = secs.as_f64().filter(|s| s.is_finite() && *s >= 0.0)?;
-            // Track lengths are far below 2^53 ms, so the cast is exact.
-            Some((
-                names::display_text(path.as_bytes()),
-                (secs * 1000.0).round() as i64,
-            ))
+            let ms = (secs * 1000.0).round();
+            if !ms.is_finite() || ms > neo_core::dto::MAX_SAFE_INTEGER as f64 {
+                return None;
+            }
+            Some((names::display_text(path.as_bytes()), ms as i64))
         })
         .collect())
 }
@@ -330,11 +454,13 @@ pub async fn dedupe_work(
             .iter()
             .position(|r| *r == c.root_id)
             .unwrap_or(usize::MAX);
-        (root, c.location_id, c.id)
+        (c.missing, root, c.location_id, c.id)
     };
-    // The kept copy of each (path, size) among the tracks that are present.
+    // Present copies always beat missing ones. When every copy is missing, the
+    // preferred root still wins deterministically so identical files never show
+    // up duplicated in work detail.
     let mut keep: HashMap<(&[u8], i64), &CopyRow> = HashMap::new();
-    for c in copies.iter().filter(|c| !c.missing) {
+    for c in &copies {
         let Some(size) = c.size else { continue };
         let slot = keep.entry((c.rel_path.as_slice(), size)).or_insert(c);
         if rank(c) < rank(slot) {

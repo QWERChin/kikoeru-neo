@@ -1,17 +1,8 @@
-import { mkdirSync } from 'node:fs';
-import { join } from 'node:path';
-import { expect, test, type Page, type TestInfo } from '@playwright/test';
+import { expect, test, type Page } from '@playwright/test';
+import { shotter, signIn } from './helpers';
 
 // Titles and track names come from contract/m2/work-detail.json.
 const WORK_TITLE = '示例作品一';
-
-async function signIn(page: Page) {
-	await page.goto('/login');
-	await page.getByRole('textbox', { name: '用户名' }).fill('admin');
-	await page.getByLabel('密码').fill('any password');
-	await page.getByRole('button', { name: '登录' }).click();
-	await expect(page.getByRole('heading', { name: '资料库', level: 1 })).toBeVisible();
-}
 
 async function openDetail(page: Page) {
 	await signIn(page);
@@ -20,12 +11,7 @@ async function openDetail(page: Page) {
 	await expect(page.getByRole('heading', { name: WORK_TITLE, level: 1 })).toBeVisible();
 }
 
-async function shot(page: Page, testInfo: TestInfo, name: string) {
-	const dir = process.env.KIKOERU_MOCK_SCREENSHOTS;
-	if (!dir) return;
-	mkdirSync(dir, { recursive: true });
-	await page.screenshot({ path: join(dir, `m2-${name}-${testInfo.project.name}.png`) });
-}
+const shot = shotter('m2');
 
 const miniPlayer = (page: Page) => page.getByRole('region', { name: '迷你播放条' });
 const media = (page: Page) => page.locator('media-player');

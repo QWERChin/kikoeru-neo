@@ -96,6 +96,11 @@ fn sort(params: &Params) -> Result<Sort, HttpError> {
 const MAX_QUERY_CHARS: usize = 200;
 
 fn filter(params: &Params) -> Result<Filter, HttpError> {
+    for (name, value) in [("q", &params.q), ("va", &params.va), ("root", &params.root)] {
+        if value.as_deref().is_some_and(neo_core::text::contains_nul) {
+            return Err(HttpError::invalid_request(format!("{name} 不能包含空字符")));
+        }
+    }
     for (name, value) in [("q", &params.q), ("va", &params.va)] {
         if value
             .as_deref()
@@ -182,9 +187,11 @@ async fn page_of(
     query: ListQuery,
     page: u32,
 ) -> Result<Json<Page<WorkSummary>>, HttpError> {
-    let db = state.db();
-    let total = works::count(db, &query).await?;
-    let items = works::list(db, &query).await.map_err(HttpError::internal)?;
+    // Execute list and count inside one read transaction so `items` and
+    // `total` share a consistent snapshot while skipping count on partial page 1.
+    let (items, total) = works::page(state.db(), &query)
+        .await
+        .map_err(HttpError::internal)?;
     Ok(Json(Page {
         items,
         page,

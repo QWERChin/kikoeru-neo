@@ -66,15 +66,7 @@ impl DataDir {
             private_dir(&root.join(sub))?;
         }
         if create_sqlite {
-            let db = dir.database();
-            OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .private()
-                .open(&db)
-                .with_context(|| format!("cannot create {}", db.display()))?;
-            check_mode(&db, 0o022, "writable by group or others")?;
+            ensure_sqlite_file(&dir.database())?;
         }
         Ok(dir)
     }
@@ -130,17 +122,7 @@ impl DataDir {
     /// Removes leftovers of generation jobs that were running when the
     /// process last stopped. They are never complete.
     pub fn clear_tmp(&self) -> Result<()> {
-        let tmp = self.root.join("cache/tmp");
-        for entry in fs::read_dir(&tmp).with_context(|| format!("cannot read {}", tmp.display()))? {
-            let path = entry?.path();
-            let removed = if path.is_dir() && !path.is_symlink() {
-                fs::remove_dir_all(&path)
-            } else {
-                fs::remove_file(&path)
-            };
-            removed.with_context(|| format!("cannot remove {}", path.display()))?;
-        }
-        Ok(())
+        clear_tmp_dir(&self.root)
     }
 
     /// Loads the signing key, generating it on first start. The key never
@@ -169,6 +151,169 @@ impl DataDir {
             Err(e) => Err(e).with_context(|| format!("cannot stat {}", path.display())),
         }
     }
+}
+
+/// Creates or opens `neo.sqlite3` without following a symlink (dangling or
+/// live), so a planted link cannot create or alter a file outside `data_dir`.
+fn ensure_sqlite_file(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
+                bail!("{} is not a regular file", path.display());
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("cannot stat {}", path.display())),
+    }
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(false).private();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let flags = rustix::fs::OFlags::NOFOLLOW
+            .union(rustix::fs::OFlags::NONBLOCK)
+            .bits() as i32;
+        opts.custom_flags(flags);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = opts
+        .open(path)
+        .with_context(|| format!("cannot create {}", path.display()))?;
+    let meta = file
+        .metadata()
+        .with_context(|| format!("cannot stat {}", path.display()))?;
+    if is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
+        bail!("{} is not a regular file", path.display());
+    }
+    check_mode(path, 0o022, "writable by group or others")?;
+    Ok(())
+}
+
+fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+#[cfg(unix)]
+fn clear_tmp_dir(root: &Path) -> Result<()> {
+    use rustix::fs::{self as rfs, Mode, OFlags};
+
+    let root_fd = rfs::open(
+        root,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(io::Error::from)
+    .with_context(|| format!("cannot open {}", root.display()))?;
+    let nofollow_dir = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let cache_fd = rfs::openat(&root_fd, "cache", nofollow_dir, Mode::empty())
+        .map_err(io::Error::from)
+        .with_context(|| format!("cannot open {}", root.join("cache").display()))?;
+    let tmp_fd = rfs::openat(&cache_fd, "tmp", nofollow_dir, Mode::empty())
+        .map_err(io::Error::from)
+        .with_context(|| format!("cannot open {}", root.join("cache/tmp").display()))?;
+    clear_dir_fd(&tmp_fd, &root.join("cache/tmp"))
+}
+
+#[cfg(unix)]
+fn clear_dir_fd(dir: &rustix::fd::OwnedFd, display_dir: &Path) -> Result<()> {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+    use rustix::fs::{self as rfs, AtFlags, Dir, FileType, Mode, OFlags};
+
+    let mut entries = Vec::new();
+    let mut reader = Dir::read_from(dir)
+        .map_err(io::Error::from)
+        .with_context(|| format!("cannot read {}", display_dir.display()))?;
+    while let Some(item) = reader.read() {
+        let item = item
+            .map_err(io::Error::from)
+            .with_context(|| format!("cannot read {}", display_dir.display()))?;
+        let name = item.file_name().to_bytes();
+        if name == b"." || name == b".." {
+            continue;
+        }
+        entries.push(name.to_vec());
+    }
+    drop(reader);
+
+    for name in entries {
+        let name_os = OsStr::from_bytes(&name);
+        let child_path = display_dir.join(name_os);
+        let stat = rfs::statat(dir, name_os, AtFlags::SYMLINK_NOFOLLOW)
+            .map_err(io::Error::from)
+            .with_context(|| format!("cannot stat {}", child_path.display()))?;
+        if FileType::from_raw_mode(stat.st_mode) == FileType::Directory {
+            let sub_fd = rfs::openat(
+                dir,
+                name_os,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(io::Error::from)
+            .with_context(|| format!("cannot open {}", child_path.display()))?;
+            clear_dir_fd(&sub_fd, &child_path)?;
+            drop(sub_fd);
+            rfs::unlinkat(dir, name_os, AtFlags::REMOVEDIR)
+                .map_err(io::Error::from)
+                .with_context(|| format!("cannot remove {}", child_path.display()))?;
+        } else {
+            rfs::unlinkat(dir, name_os, AtFlags::empty())
+                .map_err(io::Error::from)
+                .with_context(|| format!("cannot remove {}", child_path.display()))?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn clear_tmp_dir(root: &Path) -> Result<()> {
+    let cache = root.join("cache");
+    ensure_real_dir(&cache)?;
+    let tmp = cache.join("tmp");
+    ensure_real_dir(&tmp)?;
+    for entry in fs::read_dir(&tmp).with_context(|| format!("cannot read {}", tmp.display()))? {
+        let path = entry?.path();
+        let meta = fs::symlink_metadata(&path)
+            .with_context(|| format!("cannot stat {}", path.display()))?;
+        let removed = if is_symlink_or_reparse(&meta) {
+            if meta.is_dir() {
+                fs::remove_dir(&path)
+            } else {
+                fs::remove_file(&path)
+            }
+        } else if meta.is_dir() {
+            fs::remove_dir_all(&path)
+        } else {
+            fs::remove_file(&path)
+        };
+        removed.with_context(|| format!("cannot remove {}", path.display()))?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn ensure_real_dir(path: &Path) -> Result<()> {
+    let meta =
+        fs::symlink_metadata(path).with_context(|| format!("cannot stat {}", path.display()))?;
+    if is_symlink_or_reparse(&meta) || !meta.file_type().is_dir() {
+        bail!("{} is not a directory", path.display());
+    }
+    Ok(())
 }
 
 /// Reads an existing key. The key must be a regular file, so a symlink

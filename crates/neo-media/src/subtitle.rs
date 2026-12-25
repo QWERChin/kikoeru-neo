@@ -4,6 +4,9 @@
 //! text. With `format=ass` the route serves the ass file as it is instead,
 //! for JASSUB to render over video.
 
+use std::borrow::Cow;
+use std::fmt::Write as _;
+
 /// Largest subtitle file read. Real lyric and subtitle files are far below.
 pub const MAX_SUBTITLE_BYTES: usize = 4 << 20;
 /// Largest WebVTT produced. An lrc line can carry many timestamps and so
@@ -21,12 +24,16 @@ pub enum SubtitleFormat {
 impl SubtitleFormat {
     /// From a file extension, case-insensitively. `ssa` is read as ass.
     pub fn from_extension(ext: &str) -> Option<Self> {
-        match ext.to_ascii_lowercase().as_str() {
-            "lrc" => Some(Self::Lrc),
-            "srt" => Some(Self::Srt),
-            "vtt" => Some(Self::Vtt),
-            "ass" | "ssa" => Some(Self::Ass),
-            _ => None,
+        if ext.eq_ignore_ascii_case("lrc") {
+            Some(Self::Lrc)
+        } else if ext.eq_ignore_ascii_case("srt") {
+            Some(Self::Srt)
+        } else if ext.eq_ignore_ascii_case("vtt") {
+            Some(Self::Vtt)
+        } else if ext.eq_ignore_ascii_case("ass") || ext.eq_ignore_ascii_case("ssa") {
+            Some(Self::Ass)
+        } else {
+            None
         }
     }
 }
@@ -52,46 +59,50 @@ pub fn decode(bytes: &[u8]) -> String {
 
 /// Converts decoded subtitle text to WebVTT.
 pub fn to_webvtt(format: SubtitleFormat, text: &str) -> String {
-    let text = text.replace("\r\n", "\n").replace('\r', "\n");
-    let cues = match format {
-        SubtitleFormat::Lrc => lrc(&text),
-        SubtitleFormat::Srt | SubtitleFormat::Vtt => srt_or_vtt(&text),
-        SubtitleFormat::Ass => ass(&text),
+    let text: Cow<'_, str> = if text.contains('\r') {
+        Cow::Owned(text.replace("\r\n", "\n").replace('\r', "\n"))
+    } else {
+        Cow::Borrowed(text)
     };
-    let mut out = String::from("WEBVTT\n");
-    for cue in cues {
-        let block = format!(
-            "\n{} --> {}\n{}\n",
-            timestamp(cue.start),
-            timestamp(cue.end),
-            escape(&cue.text)
-        );
-        // Measured after escaping, which can make text five times longer.
-        if out.len() + block.len() > MAX_WEBVTT_BYTES {
-            break;
-        }
-        out.push_str(&block);
+    let mut out = String::with_capacity((text.len() + 64).min(MAX_WEBVTT_BYTES));
+    out.push_str("WEBVTT\n");
+    match format {
+        SubtitleFormat::Lrc => lrc_to_webvtt(&text, &mut out),
+        SubtitleFormat::Srt | SubtitleFormat::Vtt => srt_or_vtt_to_webvtt(&text, &mut out),
+        SubtitleFormat::Ass => ass_to_webvtt(&text, &mut out),
     }
     out
 }
 
-#[derive(Debug, PartialEq)]
-struct Cue {
-    start: u64,
-    end: u64,
-    /// Shared, because one lrc line with many timestamps yields many cues.
-    text: std::rc::Rc<str>,
+/// Appends one cue block to `out`, rolling back and returning `false` if the
+/// escaped output exceeds `MAX_WEBVTT_BYTES`.
+fn push_cue(out: &mut String, start: u64, end: u64, text: &str) -> bool {
+    let saved = out.len();
+    out.push('\n');
+    write_timestamp(out, start);
+    out.push_str(" --> ");
+    write_timestamp(out, end);
+    out.push('\n');
+    write_escaped(out, text, MAX_WEBVTT_BYTES);
+    out.push('\n');
+    // Measured after escaping, which can make text five times longer.
+    if out.len() > MAX_WEBVTT_BYTES {
+        out.truncate(saved);
+        return false;
+    }
+    true
 }
 
 /// How long the last lrc line stays up, since lrc has no end times.
 const LAST_LRC_LINE_MS: u64 = 5000;
 
-fn lrc(text: &str) -> Vec<Cue> {
-    let mut timed: Vec<(u64, std::rc::Rc<str>)> = Vec::new();
+fn lrc_to_webvtt(text: &str, out: &mut String) {
+    let mut timed: Vec<(u64, &str)> = Vec::new();
+    let mut stamps: Vec<u64> = Vec::new();
     let mut offset: i64 = 0;
     for line in text.lines() {
         let mut rest = line.trim();
-        let mut stamps = Vec::new();
+        stamps.clear();
         while let Some(tag) = rest.strip_prefix('[') {
             let Some(close) = tag.find(']') else { break };
             let inner = &tag[..close];
@@ -108,9 +119,12 @@ fn lrc(text: &str) -> Vec<Cue> {
             }
             rest = &tag[close + 1..];
         }
-        let text: std::rc::Rc<str> = rest.trim().into();
-        for stamp in stamps {
-            timed.push((stamp, text.clone()));
+        if stamps.is_empty() {
+            continue;
+        }
+        let body = rest.trim();
+        for &stamp in &stamps {
+            timed.push((stamp, body));
         }
     }
     // A positive offset shows lyrics earlier.
@@ -120,39 +134,37 @@ fn lrc(text: &str) -> Vec<Cue> {
             .min(MAX_TIME_MS)
     };
     timed.sort_by_key(|(ms, _)| *ms);
-    // The next later time for each line, so an original and its
-    // translation sharing a timestamp both stay up until the following line.
-    // One backward pass keeps this linear when many lines share a time.
-    let mut next_later = vec![None; timed.len()];
-    let (mut group, mut after) = (None, None);
-    for i in (0..timed.len()).rev() {
-        // Times only fall walking backwards through the sorted list.
-        if group != Some(timed[i].0) {
-            after = group;
-            group = Some(timed[i].0);
+    // Walk equal-timestamp runs in one linear pass so an original and its
+    // translation sharing a timestamp both last until the next distinct time.
+    let mut i = 0;
+    while i < timed.len() {
+        let start = timed[i].0;
+        let mut j = i + 1;
+        while j < timed.len() && timed[j].0 == start {
+            j += 1;
         }
-        next_later[i] = after;
-    }
-    let mut cues = Vec::new();
-    for (i, (start, line)) in timed.iter().enumerate() {
-        if line.is_empty() {
-            continue;
+        let end = timed
+            .get(j)
+            .map_or(start + LAST_LRC_LINE_MS, |&(next, _)| next);
+        let shifted_start = shift(start);
+        let shifted_end = shift(end.max(start));
+        for &(_, line) in &timed[i..j] {
+            if line.is_empty() {
+                continue;
+            }
+            if !push_cue(out, shifted_start, shifted_end, line) {
+                return;
+            }
         }
-        let end = next_later[i].unwrap_or(start + LAST_LRC_LINE_MS);
-        cues.push(Cue {
-            start: shift(*start),
-            end: shift(end.max(*start)),
-            text: line.clone(),
-        });
+        i = j;
     }
-    cues
 }
 
 /// An ID tag such as `ti:Title` or `offset:500`.
 fn is_lrc_tag(inner: &str) -> bool {
     inner
         .split_once(':')
-        .is_some_and(|(key, _)| !key.is_empty() && key.chars().all(|c| c.is_ascii_alphabetic()))
+        .is_some_and(|(key, _)| !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphabetic()))
 }
 
 /// `mm:ss`, `mm:ss.xx` or `mm:ss.xxx`.
@@ -190,9 +202,9 @@ fn within_limit(ms: u64) -> Option<u64> {
 /// srt and vtt share the `start --> end` line followed by text lines.
 /// WebVTT input escapes `&`, `<` and `>`, and srt files often carry the same
 /// HTML entities, so entities are decoded first and escaped once on output.
-fn srt_or_vtt(text: &str) -> Vec<Cue> {
-    let mut cues = Vec::new();
+fn srt_or_vtt_to_webvtt(text: &str, out: &mut String) {
     let mut lines = text.lines().peekable();
+    let mut joined = String::new();
     while let Some(line) = lines.next() {
         let Some((start, end)) = line.split_once("-->") else {
             continue;
@@ -203,38 +215,53 @@ fn srt_or_vtt(text: &str) -> Vec<Cue> {
         ) else {
             continue;
         };
-        let mut body = Vec::new();
+        joined.clear();
+        let mut count = 0usize;
         while let Some(next) = lines.peek() {
             if next.trim().is_empty() {
                 break;
             }
-            let line = strip_tags(lines.next().unwrap_or_default());
-            body.push(unescape(&line));
+            let raw = lines.next().unwrap_or_default();
+            let stripped = strip_tags(raw);
+            let clean = unescape(&stripped);
+            if count > 0 {
+                joined.push('\n');
+            }
+            joined.push_str(&clean);
+            count += 1;
         }
-        if !body.is_empty() {
-            cues.push(Cue {
-                start,
-                end: end.max(start),
-                text: body.join("\n").into(),
-            });
+        if count > 0 && !push_cue(out, start, end.max(start), &joined) {
+            return;
         }
     }
-    cues
 }
 
 /// `hh:mm:ss,mmm`, `hh:mm:ss.mmm` or `mm:ss.mmm`.
 fn clock(text: &str) -> Option<u64> {
-    let text = text.trim().replace(',', ".");
-    let parts: Vec<&str> = text.split(':').collect();
-    let (h, m, s) = match parts.as_slice() {
-        [h, m, s] => (h.parse::<u64>().ok()?, m.parse::<u64>().ok()?, *s),
-        [m, s] => (0, m.parse::<u64>().ok()?, *s),
-        _ => return None,
+    let s = text.trim();
+    let (a, rest) = s.split_once(':')?;
+    let (h, m, sec_str) = match rest.split_once(':') {
+        Some((b, c)) => {
+            if c.contains(':') {
+                return None;
+            }
+            (a.parse::<u64>().ok()?, b.parse::<u64>().ok()?, c)
+        }
+        None => (0, a.parse::<u64>().ok()?, rest),
     };
-    let (whole, fraction) = s.split_once('.').unwrap_or((s, "0"));
-    let whole: u64 = whole.parse().ok()?;
-    let fraction = format!("{fraction:0<3}");
-    let ms: u64 = fraction.get(..3)?.parse().ok()?;
+    let (whole_str, fraction) = sec_str.split_once(['.', ',']).unwrap_or((sec_str, "0"));
+    let whole: u64 = whole_str.parse().ok()?;
+    let ms: u64 = if fraction.len() >= 3 {
+        let prefix = fraction.get(..3)?;
+        if prefix.contains(',') {
+            return None;
+        }
+        prefix.parse::<u64>().ok()?
+    } else {
+        let mut buf = [b'0'; 3];
+        buf[..fraction.len()].copy_from_slice(fraction.as_bytes());
+        std::str::from_utf8(&buf).ok()?.parse::<u64>().ok()?
+    };
     let minutes = h.checked_mul(60)?.checked_add(m)?;
     within_limit(
         minutes
@@ -248,9 +275,13 @@ fn clock(text: &str) -> Option<u64> {
 /// Removes srt's `<i>`-style tags and WebVTT's cue tags, which the output
 /// would read differently. A `<` that starts no tag, as in `1 < 2` or `<3`,
 /// is text and is escaped on output like any other.
-fn strip_tags(line: &str) -> String {
+fn strip_tags(line: &str) -> Cow<'_, str> {
+    let Some(first) = line.find('<') else {
+        return Cow::Borrowed(line);
+    };
     let mut out = String::with_capacity(line.len());
-    let mut rest = line;
+    out.push_str(&line[..first]);
+    let mut rest = &line[first..];
     while let Some(start) = rest.find('<') {
         out.push_str(&rest[..start]);
         let after = &rest[start + 1..];
@@ -265,7 +296,7 @@ fn strip_tags(line: &str) -> String {
         }
     }
     out.push_str(rest);
-    out
+    Cow::Owned(out)
 }
 
 /// Whether what sits between `<` and `>` is a tag: a name, optionally
@@ -277,8 +308,8 @@ fn is_tag(inner: &str) -> bool {
     if inner.starts_with(|c: char| c.is_ascii_digit()) {
         return inner.contains(':')
             && inner
-                .chars()
-                .all(|c| c.is_ascii_digit() || c == ':' || c == '.');
+                .bytes()
+                .all(|b| b.is_ascii_digit() || b == b':' || b == b'.');
     }
     let name = inner.strip_prefix('/').unwrap_or(inner);
     let len = name
@@ -291,10 +322,14 @@ fn is_tag(inner: &str) -> bool {
             .is_none_or(|c| c.is_whitespace() || c == '.' || c == '/')
 }
 
-fn ass(text: &str) -> Vec<Cue> {
-    let mut fields: Vec<String> = Vec::new();
+fn ass_to_webvtt(text: &str, out: &mut String) {
+    let mut field_count: usize = 0;
+    let mut start_idx: Option<usize> = None;
+    let mut end_idx: Option<usize> = None;
+    let mut text_idx: Option<usize> = None;
     let mut in_events = false;
-    let mut cues = Vec::new();
+    let mut arena = String::with_capacity(text.len() / 2);
+    let mut entries: Vec<(u64, u64, usize, usize)> = Vec::new();
     for line in text.lines() {
         let line = line.trim();
         if line.starts_with('[') {
@@ -305,68 +340,148 @@ fn ass(text: &str) -> Vec<Cue> {
             continue;
         }
         if let Some(format) = line.strip_prefix("Format:") {
-            fields = format
-                .split(',')
-                .map(|f| f.trim().to_ascii_lowercase())
-                .collect();
+            field_count = 0;
+            start_idx = None;
+            end_idx = None;
+            text_idx = None;
+            for (i, field) in format.split(',').enumerate() {
+                let f = field.trim();
+                if start_idx.is_none() && f.eq_ignore_ascii_case("start") {
+                    start_idx = Some(i);
+                } else if end_idx.is_none() && f.eq_ignore_ascii_case("end") {
+                    end_idx = Some(i);
+                } else if text_idx.is_none() && f.eq_ignore_ascii_case("text") {
+                    text_idx = Some(i);
+                }
+                field_count = i + 1;
+            }
             continue;
         }
         let Some(dialogue) = line.strip_prefix("Dialogue:") else {
             continue;
         };
-        if fields.is_empty() {
+        let (Some(si), Some(ei), Some(ti)) = (start_idx, end_idx, text_idx) else {
             continue;
-        }
-        // Text is the last field and may itself contain commas.
-        let values: Vec<&str> = dialogue.splitn(fields.len(), ',').map(str::trim).collect();
-        let field = |name: &str| {
-            fields
-                .iter()
-                .position(|f| f == name)
-                .and_then(|i| values.get(i).copied())
         };
-        let (Some(start), Some(end), Some(text)) = (field("start"), field("end"), field("text"))
-        else {
+        // Text is the last field and may itself contain commas.
+        let mut start = None;
+        let mut end = None;
+        let mut body = None;
+        for (i, val) in dialogue.splitn(field_count, ',').enumerate() {
+            if i == si {
+                start = Some(val.trim());
+            } else if i == ei {
+                end = Some(val.trim());
+            } else if i == ti {
+                body = Some(val.trim());
+            }
+        }
+        let (Some(start), Some(end), Some(body)) = (start, end, body) else {
             continue;
         };
         let (Some(start), Some(end)) = (clock(start), clock(end)) else {
             continue;
         };
-        let text = strip_ass_overrides(text);
-        if !text.trim().is_empty() {
-            cues.push(Cue {
-                start,
-                end: end.max(start),
-                text: text.into(),
-            });
+        let stripped = strip_ass_overrides(body);
+        if !stripped.trim().is_empty() {
+            let from = arena.len();
+            arena.push_str(&stripped);
+            let to = arena.len();
+            entries.push((start, end.max(start), from, to));
         }
     }
-    cues.sort_by_key(|cue| cue.start);
-    cues
+    entries.sort_by_key(|e| e.0);
+    for (start, end, from, to) in entries {
+        if !push_cue(out, start, end, &arena[from..to]) {
+            return;
+        }
+    }
 }
 
 /// Drops `{\...}` override blocks and turns `\N` and `\n` into line breaks.
-fn strip_ass_overrides(text: &str) -> String {
-    let mut out = String::new();
+fn strip_ass_overrides(text: &str) -> Cow<'_, str> {
+    let has_brace = text.contains('{');
+    let has_slash = text.contains('\\');
+    if !has_brace && !has_slash {
+        return Cow::Borrowed(text);
+    }
+    if !has_brace {
+        return replace_ass_escapes(text);
+    }
+    let mut out = String::with_capacity(text.len());
     let mut depth = 0usize;
-    for ch in text.chars() {
-        match ch {
-            '{' => depth += 1,
-            '}' if depth > 0 => depth -= 1,
-            _ if depth == 0 => out.push(ch),
+    let bytes = text.as_bytes();
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'{' => {
+                if depth == 0 {
+                    out.push_str(&text[start..i]);
+                }
+                depth += 1;
+            }
+            b'}' if depth > 0 => {
+                depth -= 1;
+                if depth == 0 {
+                    start = i + 1;
+                }
+            }
             _ => {}
         }
     }
-    out.replace("\\N", "\n")
-        .replace("\\n", "\n")
-        .replace("\\h", " ")
+    if depth == 0 {
+        out.push_str(&text[start..]);
+    }
+    if !out.contains('\\') {
+        return Cow::Owned(out);
+    }
+    match replace_ass_escapes(&out) {
+        Cow::Borrowed(_) => Cow::Owned(out),
+        Cow::Owned(s) => Cow::Owned(s),
+    }
+}
+
+fn replace_ass_escapes(text: &str) -> Cow<'_, str> {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    let mut out: Option<String> = None;
+    let mut start = 0;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'\\' {
+            let repl = match bytes[i + 1] {
+                b'N' | b'n' => Some('\n'),
+                b'h' => Some(' '),
+                _ => None,
+            };
+            if let Some(ch) = repl {
+                let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
+                buf.push_str(&text[start..i]);
+                buf.push(ch);
+                i += 2;
+                start = i;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&text[start..]);
+            Cow::Owned(buf)
+        }
+        None => Cow::Borrowed(text),
+    }
 }
 
 /// Decodes the character references subtitle files use: the common named
 /// ones and decimal or hex numeric ones. Anything else is left as text.
-fn unescape(text: &str) -> String {
+fn unescape(text: &str) -> Cow<'_, str> {
+    let Some(first) = text.find('&') else {
+        return Cow::Borrowed(text);
+    };
     let mut out = String::with_capacity(text.len());
-    let mut rest = text;
+    out.push_str(&text[..first]);
+    let mut rest = &text[first..];
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         rest = &rest[amp..];
@@ -412,29 +527,68 @@ fn unescape(text: &str) -> String {
         }
     }
     out.push_str(rest);
-    out
+    Cow::Owned(out)
 }
 
-fn timestamp(ms: u64) -> String {
-    format!(
-        "{:02}:{:02}:{:02}.{:03}",
-        ms / 3_600_000,
-        ms / 60_000 % 60,
-        ms / 1000 % 60,
-        ms % 1000
-    )
+fn write_timestamp(out: &mut String, ms: u64) {
+    let h = ms / 3_600_000;
+    let m = (ms / 60_000) % 60;
+    let s = (ms / 1000) % 60;
+    let frac = ms % 1000;
+    if h < 100 {
+        let buf = [
+            b'0' + (h / 10) as u8,
+            b'0' + (h % 10) as u8,
+            b':',
+            b'0' + (m / 10) as u8,
+            b'0' + (m % 10) as u8,
+            b':',
+            b'0' + (s / 10) as u8,
+            b'0' + (s % 10) as u8,
+            b'.',
+            b'0' + (frac / 100) as u8,
+            b'0' + ((frac / 10) % 10) as u8,
+            b'0' + (frac % 10) as u8,
+        ];
+        out.push_str(std::str::from_utf8(&buf).expect("digits are ASCII"));
+    } else {
+        let _ = write!(out, "{h:02}:{m:02}:{s:02}.{frac:03}");
+    }
 }
 
 /// Cue text must not contain `-->` or blank lines, and `<` and `&` start
-/// markup in WebVTT.
-fn escape(text: &str) -> String {
-    text.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .collect::<Vec<_>>()
-        .join("\n")
+/// markup in WebVTT. Stops early once `out` exceeds `limit`.
+fn write_escaped(out: &mut String, text: &str, limit: usize) {
+    let mut first = true;
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if !first {
+            out.push('\n');
+        }
+        first = false;
+        let bytes = line.as_bytes();
+        let mut start = 0;
+        for (i, &b) in bytes.iter().enumerate() {
+            let repl = match b {
+                b'&' => "&amp;",
+                b'<' => "&lt;",
+                b'>' => "&gt;",
+                _ => continue,
+            };
+            out.push_str(&line[start..i]);
+            out.push_str(repl);
+            start = i + 1;
+            if out.len() > limit {
+                return;
+            }
+        }
+        out.push_str(&line[start..]);
+        if out.len() > limit {
+            return;
+        }
+    }
 }
 
 #[cfg(test)]

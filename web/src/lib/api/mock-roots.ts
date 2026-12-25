@@ -11,9 +11,9 @@
 import roots from '../../../../contract/m7/roots.json';
 import webdavRoots from '../../../../contract/webdav/roots.json';
 import type { ApiRequest, ApiResponse } from './transport';
-import type { ErrorCode, ErrorResponse, RootInputSettings, RootSettings, RootStatus } from './types';
+import type { RootInputSettings, RootSettings, RootStatus } from './types';
 import { markRootMissing } from './mock-admin';
-import { catalog } from './mock-catalog';
+import { catalog, mockError as errorResponse } from './mock-catalog';
 import { scanRunningFor } from './mock-tasks';
 
 export const MOCK_UNREACHABLE_HOST = 'unreachable';
@@ -36,10 +36,6 @@ function redacted(body: unknown): unknown {
 	const settings = copy?.settings;
 	if (settings && typeof settings.password === 'string') settings.password = '<redacted>';
 	return copy;
-}
-
-function errorResponse(status: number, code: ErrorCode, message: string): ApiResponse {
-	return { status, body: { error: { code, message } } satisfies ErrorResponse };
 }
 
 const ROOT_ID = /^[a-z0-9][a-z0-9_-]{0,31}$/;

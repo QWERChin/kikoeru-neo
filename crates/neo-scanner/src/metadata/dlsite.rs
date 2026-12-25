@@ -6,15 +6,18 @@
 
 use std::time::Duration;
 
-use neo_core::date::is_calendar_date;
-use reqwest::{Client, ClientBuilder, StatusCode};
+use neo_core::{date::is_calendar_date, dto::Id};
+use reqwest::{ClientBuilder, StatusCode};
 use serde_json::Value;
-use tokio::{sync::Mutex, time::Instant};
+use tokio::time::Instant;
 use url::Url;
 
 use super::{
     Circle, MetadataError, MetadataProvider, MetadataSource, RawTag, WorkMetadata,
-    proxy::{self, ProxyChoice, Reachable, SharedClient},
+    proxy::{
+        self, MAX_COVER_BYTES, MAX_METADATA_BYTES, PacedClient, ProxyChoice, Reachable,
+        StatusAction, client_builder, limited_redirects, non_empty_array, parse_names,
+    },
 };
 
 #[derive(Debug, Clone)]
@@ -62,82 +65,52 @@ enum Fetched {
 }
 
 pub struct DlsiteProvider {
-    client: SharedClient,
+    client: PacedClient,
     config: DlsiteConfig,
-    /// When the last request went out, shared by every caller so that
-    /// concurrent scans and refreshes still keep the spacing.
-    last: Mutex<Option<Instant>>,
 }
 
 impl DlsiteProvider {
     pub fn new(config: DlsiteConfig) -> Result<Self, MetadataError> {
-        let client = proxy::build(builder(&config), &config.proxy)?;
-        Ok(Self {
-            client: SharedClient::new(client),
-            config,
-            last: Mutex::new(None),
-        })
+        let client = PacedClient::new(
+            proxy::build(builder(&config), &config.proxy)?,
+            config.spacing,
+            config.retries,
+            config.backoff,
+            None,
+            "a DLsite",
+        );
+        Ok(Self { client, config })
     }
 
     async fn pace(&self) {
-        let mut last = self.last.lock().await;
-        if let Some(at) = *last {
-            tokio::time::sleep_until(at + self.config.spacing).await;
-        }
-        *last = Some(Instant::now());
+        self.client.pace().await;
     }
 
-    /// GET with spacing and retries, body included, so a transfer that
-    /// breaks off after the headers is retried too. 404 is a definite answer
-    /// and is not retried; other 4xx answers are not either, since repeating
-    /// them cannot help. `kind` says what a redirect the client did not
-    /// follow means.
     async fn get(&self, url: Url, kind: Fetched) -> Result<Vec<u8>, MetadataError> {
-        let mut delay = self.config.backoff;
-        let mut attempt = 0;
-        loop {
-            self.pace().await;
-            let error = match self.client.get().get(url.clone()).send().await {
-                Ok(response) if response.status().is_success() => match response.bytes().await {
-                    Ok(body) => return Ok(body.to_vec()),
-                    Err(e) => format!("{url}: {e}"),
-                },
-                Ok(response) if response.status() == StatusCode::NOT_FOUND => {
-                    return Err(MetadataError::NotFound);
-                }
-                // The client follows redirects within `hosts` only, so this
-                // one points elsewhere, and asking again gets the same
-                // answer. A cover there counts as no cover. The API sent
-                // elsewhere, say to a maintenance page, is DLsite being down.
-                Ok(response) if response.status().is_redirection() => {
-                    return Err(match kind {
-                        Fetched::Cover => MetadataError::NotFound,
-                        Fetched::Api => MetadataError::Unavailable(format!(
-                            "{url}: redirected off DLsite (HTTP {})",
-                            response.status()
+        let max_bytes = match kind {
+            Fetched::Api => MAX_METADATA_BYTES,
+            Fetched::Cover => MAX_COVER_BYTES,
+        };
+        self.client
+            .get_bytes(
+                url,
+                max_bytes,
+                |req| req,
+                |url, resp| match resp.status() {
+                    StatusCode::NOT_FOUND => StatusAction::NotFound,
+                    s if s.is_redirection() => match kind {
+                        Fetched::Cover => StatusAction::NotFound,
+                        Fetched::Api => StatusAction::FailMsg(format!(
+                            "{url}: redirected off DLsite (HTTP {s})"
                         )),
-                    });
-                }
-                Ok(response)
-                    if response.status().is_client_error()
-                        && response.status() != StatusCode::TOO_MANY_REQUESTS =>
-                {
-                    return Err(MetadataError::Unavailable(format!(
-                        "{url}: HTTP {}",
-                        response.status()
-                    )));
-                }
-                Ok(response) => format!("{url}: HTTP {}", response.status()),
-                Err(e) => format!("{url}: {e}"),
-            };
-            if attempt >= self.config.retries {
-                return Err(MetadataError::Unavailable(error));
-            }
-            attempt += 1;
-            tracing::debug!(%error, attempt, "retrying a DLsite request");
-            tokio::time::sleep(delay).await;
-            delay *= 2;
-        }
+                    },
+                    s if s.is_client_error() && s != StatusCode::TOO_MANY_REQUESTS => {
+                        StatusAction::Fail
+                    }
+                    _ => StatusAction::Retry,
+                },
+            )
+            .await
     }
 
     async fn get_json(&self, url: Url) -> Result<Value, MetadataError> {
@@ -244,47 +217,38 @@ impl MetadataProvider for DlsiteProvider {
         })
     }
 
-    /// The base's origin, or an extra host on its default port. The port
-    /// counts too, so another service on the same host is not DLsite.
+    /// The base's origin, or an extra host on the same scheme and default
+    /// port. Scheme and port count too, so another service on the same host
+    /// or a protocol downgrade is not DLsite.
     fn serves(&self, url: &Url) -> bool {
-        if !matches!(url.scheme(), "https" | "http") {
-            return false;
-        }
-        let base = &self.config.base;
-        let on_base = url.host_str() == base.host_str()
-            && url.port_or_known_default() == base.port_or_known_default();
-        on_base
-            || (url.port().is_none()
-                && url
-                    .host_str()
-                    .is_some_and(|h| self.config.hosts.iter().any(|a| a == h)))
+        serves_url(&self.config.base, &self.config.hosts, url)
     }
 }
 
-fn builder(config: &DlsiteConfig) -> ClientBuilder {
-    let allowed = allowed_hosts(config);
-    let redirects = reqwest::redirect::Policy::custom(move |attempt| {
-        if attempt.previous().len() >= 5 {
-            attempt.error("too many redirects")
-        } else if allowed
-            .iter()
-            .any(|h| Some(h.as_str()) == attempt.url().host_str())
-        {
-            attempt.follow()
-        } else {
-            attempt.stop()
-        }
-    });
-    Client::builder()
-        .timeout(config.timeout)
-        .redirect(redirects)
-        .user_agent(concat!("kikoeru-neo/", env!("CARGO_PKG_VERSION")))
+/// Shared origin boundary for [`DlsiteProvider::serves`] and the HTTP redirect
+/// policy, so redirects cannot cross to another port or scheme on an allowed
+/// host.
+fn serves_url(base: &Url, hosts: &[String], url: &Url) -> bool {
+    if !matches!(url.scheme(), "https" | "http") {
+        return false;
+    }
+    if url.origin() == base.origin() {
+        return true;
+    }
+    url.scheme() == base.scheme()
+        && url.port().is_none()
+        && url
+            .host_str()
+            .is_some_and(|h| hosts.iter().any(|a| a.eq_ignore_ascii_case(h)))
 }
 
-fn allowed_hosts(config: &DlsiteConfig) -> Vec<String> {
-    let mut hosts = config.hosts.clone();
-    hosts.extend(config.base.host_str().map(str::to_owned));
-    hosts
+fn builder(config: &DlsiteConfig) -> ClientBuilder {
+    let base = config.base.clone();
+    let hosts = config.hosts.clone();
+    client_builder(
+        config.timeout,
+        limited_redirects(move |url| serves_url(&base, &hosts, url)),
+    )
 }
 
 fn truncate(s: &str) -> String {
@@ -295,13 +259,18 @@ fn truncate(s: &str) -> String {
 /// (`type * 10^9 + number`), so circles keep their imported IDs.
 pub(super) fn circle_id(maker_id: &str) -> Option<i64> {
     let kind = match maker_id.get(..2)? {
-        "RG" => 0,
+        "RG" => 0i64,
         "BG" => 1,
         "VG" => 2,
         _ => return None,
     };
     let number: i64 = maker_id.get(2..)?.parse().ok()?;
-    (number > 0).then_some(kind * 1_000_000_000 + number)
+    if number <= 0 {
+        return None;
+    }
+    kind.checked_mul(1_000_000_000)?
+        .checked_add(number)
+        .filter(|&id| Id::try_from(id).is_ok())
 }
 
 fn parse_product(p: &Value) -> Option<WorkMetadata> {
@@ -325,15 +294,7 @@ fn parse_product(p: &Value) -> Option<WorkMetadata> {
         .and_then(|d| d.get(..10))
         .filter(|d| is_calendar_date(d))
         .map(str::to_owned);
-    let vas = p
-        .pointer("/creaters/voice_by")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|v| v.get("name")?.as_str())
-        .map(|n| n.trim().to_owned())
-        .filter(|n| !n.is_empty())
-        .collect();
+    let vas = parse_names(p.pointer("/creaters/voice_by"));
     let tags = p
         .get("genres")
         .and_then(Value::as_array)
@@ -342,7 +303,10 @@ fn parse_product(p: &Value) -> Option<WorkMetadata> {
         .filter_map(|g| {
             Some(RawTag {
                 name: g.get("name")?.as_str()?.trim().to_owned(),
-                dlsite_id: g.get("id").and_then(Value::as_i64),
+                dlsite_id: g
+                    .get("id")
+                    .and_then(Value::as_i64)
+                    .filter(|&id| Id::try_from(id).is_ok()),
             })
         })
         .filter(|t| !t.name.is_empty())
@@ -387,18 +351,15 @@ fn apply_info(meta: &mut WorkMetadata, info: &Value) {
     };
     meta.dl_count = number("dl_count").or(meta.dl_count);
     meta.price = number("price").or(meta.price);
-    meta.rate_count = number("rate_count").or(meta.rate_count);
+    meta.rate_count = number("rate_count")
+        .filter(|&n| u32::try_from(n).is_ok())
+        .or(meta.rate_count);
     meta.rate_average = info
         .get("rate_average_2dp")
         .and_then(Value::as_f64)
         .or(meta.rate_average);
-    let non_empty = |key: &str| {
-        info.get(key)
-            .filter(|v| v.as_array().is_some_and(|a| !a.is_empty()))
-            .cloned()
-    };
-    meta.rank = non_empty("rank");
-    meta.rate_count_detail = non_empty("rate_count_detail");
+    meta.rank = non_empty_array(info, "rank");
+    meta.rate_count_detail = non_empty_array(info, "rate_count_detail");
 }
 
 #[cfg(test)]

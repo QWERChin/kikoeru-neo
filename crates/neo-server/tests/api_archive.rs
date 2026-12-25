@@ -118,32 +118,21 @@ async fn unknown_works_and_empty_groups_are_not_found() {
 
 #[tokio::test]
 async fn a_client_that_stops_reading_frees_its_slot() {
-    use axum::{body::Body, http::Request};
-    use tower::ServiceExt;
     let (app, token) = library().await;
     // The test app stops waiting for a stalled client after 300 ms.
-    let router = app.router.clone();
     // Big enough to fill the pipe, so the writer blocks on the client.
     std::fs::write(app.library().join("RJ001/mp3/01.mp3"), vec![7u8; 4 << 20]).unwrap();
-    let request = || {
-        Request::get("/api/works/1/download")
-            .header("authorization", format!("Bearer {token}"))
-            .extension(axum::extract::ConnectInfo(
-                "192.0.2.10:40000".parse::<std::net::SocketAddr>().unwrap(),
-            ))
-            .body(Body::empty())
-            .unwrap()
-    };
+    let req = || Req::get("/api/works/1/download").token(&token);
     let started = std::time::Instant::now();
     let mut stalled = Vec::new();
     for _ in 0..2 {
-        let response = router.clone().oneshot(request()).await.unwrap();
+        let response = app.response(req()).await;
         assert_eq!(response.status(), StatusCode::OK);
         stalled.push(response);
     }
-    let third = router.clone().oneshot(request()).await.unwrap();
+    let third = app.response(req()).await;
     assert_full(third.status(), started);
-    admitted_again(&router, request).await;
+    admitted_again(&app, req).await;
     drop(stalled);
 }
 
@@ -162,14 +151,10 @@ fn assert_full(status: StatusCode, started: std::time::Instant) {
 /// in the test app; a busy machine can take longer to notice, so the test
 /// waits for the outcome instead of sleeping a fixed time, and only fails
 /// if no slot frees up within 15 s.
-async fn admitted_again(
-    router: &axum::Router,
-    request: impl Fn() -> axum::http::Request<axum::body::Body>,
-) {
-    use tower::ServiceExt;
+async fn admitted_again(app: &App, req: impl Fn() -> Req) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     loop {
-        let response = router.clone().oneshot(request()).await.unwrap();
+        let response = app.response(req()).await;
         if response.status() == StatusCode::OK {
             return;
         }
@@ -184,28 +169,18 @@ async fn admitted_again(
 
 #[tokio::test]
 async fn a_stall_during_headers_also_frees_the_slot() {
-    use axum::{body::Body, http::Request};
-    use tower::ServiceExt;
     let (app, token) = library().await;
     add_many_empty_files(&app).await;
-    let request = || {
-        Request::get("/api/works/1/download?group=many")
-            .header("authorization", format!("Bearer {token}"))
-            .extension(axum::extract::ConnectInfo(
-                "192.0.2.10:40000".parse::<std::net::SocketAddr>().unwrap(),
-            ))
-            .body(Body::empty())
-            .unwrap()
-    };
+    let req = || Req::get("/api/works/1/download?group=many").token(&token);
     let started = std::time::Instant::now();
     let mut stalled = Vec::new();
     for _ in 0..2 {
-        stalled.push(app.router.clone().oneshot(request()).await.unwrap());
+        stalled.push(app.response(req()).await);
     }
-    let full = app.router.clone().oneshot(request()).await.unwrap();
+    let full = app.response(req()).await;
     assert_full(full.status(), started);
     // Header writes give up too.
-    admitted_again(&app.router, request).await;
+    admitted_again(&app, req).await;
     drop(stalled);
 }
 
@@ -234,7 +209,9 @@ async fn a_slow_client_that_keeps_reading_is_never_cut_off() {
     use http_body_util::BodyExt;
     let (app, token) = library().await;
     add_many_empty_files(&app).await;
-    let response = open_download(&app, &token, "/api/works/1/download?group=many").await;
+    let response = app
+        .response(Req::get("/api/works/1/download?group=many").token(&token))
+        .await;
     let mut body = response.into_body();
     let mut bytes = Vec::new();
     let started = std::time::Instant::now();
@@ -252,25 +229,14 @@ async fn a_slow_client_that_keeps_reading_is_never_cut_off() {
     assert_eq!(entries(bytes).len(), 4000);
 }
 
-async fn open_download(app: &App, token: &str, uri: &str) -> axum::response::Response {
-    use axum::{body::Body, http::Request};
-    use tower::ServiceExt;
-    let request = Request::get(uri)
-        .header("authorization", format!("Bearer {token}"))
-        .extension(axum::extract::ConnectInfo(
-            "192.0.2.10:40000".parse::<std::net::SocketAddr>().unwrap(),
-        ))
-        .body(Body::empty())
-        .unwrap();
-    app.router.clone().oneshot(request).await.unwrap()
-}
-
 #[tokio::test]
 async fn a_file_gone_since_the_scan_fails_the_download_instead_of_ending_it() {
     use http_body_util::BodyExt;
     let (app, token) = library().await;
     std::fs::remove_file(app.library().join("RJ001/cover.jpg")).unwrap();
-    let response = open_download(&app, &token, "/api/works/1/download").await;
+    let response = app
+        .response(Req::get("/api/works/1/download").token(&token))
+        .await;
     assert_eq!(response.status(), StatusCode::OK);
     assert!(
         response.into_body().collect().await.is_err(),
@@ -284,7 +250,9 @@ async fn a_file_truncated_while_archived_fails_the_download() {
     let (app, token) = library().await;
     let path = app.library().join("RJ001/mp3/01.mp3");
     std::fs::write(&path, vec![1u8; 4 << 20]).unwrap();
-    let response = open_download(&app, &token, "/api/works/1/download?group=mp3").await;
+    let response = app
+        .response(Req::get("/api/works/1/download?group=mp3").token(&token))
+        .await;
     let mut body = response.into_body();
     // The first frames arrive while the writer is still inside the big file.
     body.frame().await.unwrap().unwrap();

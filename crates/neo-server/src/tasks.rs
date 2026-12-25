@@ -8,7 +8,7 @@ mod scan_queue;
 mod tests;
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -16,10 +16,13 @@ use std::{
 use futures_util::future::BoxFuture;
 use neo_db::{
     Db, now_ms,
-    tasks::{self, CommitStatus, EndState, Enqueued, TaskRow},
+    tasks::{self, BatchEnqueueItem, BatchEnqueued, CommitStatus, EndState, Enqueued, TaskRow},
 };
 use tokio::sync::{Semaphore, oneshot, watch};
-use tokio_util::{sync::CancellationToken, task::TaskTracker};
+use tokio_util::{
+    sync::CancellationToken,
+    task::{TaskTracker, task_tracker::TaskTrackerToken},
+};
 
 pub use scan_queue::ScanPermit;
 use scan_queue::{ScanQueue, Ticket};
@@ -184,11 +187,62 @@ struct Requesters {
     ended: Option<Instant>,
 }
 
+struct QueuedLight {
+    id: i64,
+    about: About,
+    timeout: Option<Duration>,
+    job: Job,
+}
+
+struct LightState {
+    queue: VecDeque<QueuedLight>,
+    workers: usize,
+    closed: bool,
+}
+
+/// Bounded worker queue for `Lane::Light`. Queued probes stay as compact
+/// structs in a `VecDeque` instead of spawning thousands of idle Tokio tasks
+/// and semaphore waiters during a large library scan.
+struct LightQueue {
+    max_workers: usize,
+    state: Mutex<LightState>,
+}
+
+impl LightQueue {
+    fn new(max_workers: usize) -> Self {
+        Self {
+            max_workers,
+            state: Mutex::new(LightState {
+                queue: VecDeque::new(),
+                workers: 0,
+                closed: false,
+            }),
+        }
+    }
+
+    fn remove(&self, id: i64) -> Option<QueuedLight> {
+        let mut state = self.state.lock().expect("light queue poisoned");
+        let pos = state.queue.iter().position(|item| item.id == id)?;
+        state.queue.remove(pos)
+    }
+
+    fn close_and_drain(&self) -> Vec<QueuedLight> {
+        let mut state = self.state.lock().expect("light queue poisoned");
+        state.closed = true;
+        state.queue.drain(..).collect()
+    }
+}
+
 struct Inner {
     db: Db,
     heavy: Arc<Semaphore>,
-    light: Arc<Semaphore>,
+    light: LightQueue,
     scan: Arc<ScanQueue>,
+    /// Held in shared mode while a `Lane::Scan` enqueue or recovery commits its
+    /// DB row and registers the task in `ScanQueue`. Snapshot readers that see
+    /// a queued scan missing from `ScanQueue` wait on the exclusive side so
+    /// they never emit `queue_position: null` for a scan mid-admission.
+    scan_admission: tokio::sync::RwLock<()>,
     /// Serializes moves, so the order written to the database for the next
     /// start is the order the queue in memory ends up in.
     moves: tokio::sync::Mutex<()>,
@@ -220,7 +274,9 @@ struct Registry {
 /// kept in the same entry, so it leaves with the task: a cancel landing
 /// while the task finishes cannot leave a mark behind.
 struct Live {
-    cancel: CancellationToken,
+    /// `None` while a light task waits in `LightQueue`; populated when a
+    /// worker picks it up so thousands of queued probes allocate no tokens.
+    cancel: Option<CancellationToken>,
     /// A caller cancelled it, as opposed to shutdown stopping it. An
     /// explicit cancel must end as `cancelled` even if shutdown follows.
     by_caller: bool,
@@ -231,8 +287,9 @@ impl Scheduler {
         Self(Arc::new(Inner {
             db,
             heavy: Arc::new(Semaphore::new(heavy_jobs)),
-            light: Arc::new(Semaphore::new(light_jobs)),
+            light: LightQueue::new(light_jobs),
             scan: Arc::new(ScanQueue::default()),
+            scan_admission: tokio::sync::RwLock::new(()),
             moves: tokio::sync::Mutex::new(()),
             live: Mutex::new(Registry::default()),
             requesters: Mutex::new(HashMap::new()),
@@ -274,6 +331,11 @@ impl Scheduler {
     }
 
     async fn enqueue_and_spawn(&self, spec: TaskSpec, job: Job) -> Result<Submitted, SubmitError> {
+        let _admitting = if spec.lane == Lane::Scan {
+            Some(self.0.scan_admission.read().await)
+        } else {
+            None
+        };
         let payload = spec.payload.to_string();
         let limit = spec
             .queue_limit
@@ -308,18 +370,107 @@ impl Scheduler {
         Ok(Submitted { id, created: true })
     }
 
+    /// Creates a batch of internal tasks (with no `queue_limit`) in one
+    /// database transaction and starts any newly created ones.
+    ///
+    /// # Errors
+    /// A database error.
+    pub async fn submit_batch(
+        &self,
+        items: Vec<(TaskSpec, Job)>,
+    ) -> Result<Vec<Submitted>, SubmitError> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (reply, answer) = oneshot::channel();
+        let this = self.clone();
+        self.spawn_tracked(async move {
+            let _ = reply.send(this.enqueue_and_spawn_batch(items).await);
+        });
+        answer
+            .await
+            .unwrap_or(Err(SubmitError::Db(sqlx::Error::WorkerCrashed)))
+    }
+
+    async fn enqueue_and_spawn_batch(
+        &self,
+        items: Vec<(TaskSpec, Job)>,
+    ) -> Result<Vec<Submitted>, SubmitError> {
+        let _admitting = if items.iter().any(|(spec, _)| spec.lane == Lane::Scan) {
+            Some(self.0.scan_admission.read().await)
+        } else {
+            None
+        };
+        let mut db_items = Vec::with_capacity(items.len());
+        let mut meta = Vec::with_capacity(items.len());
+        for (spec, job) in items {
+            debug_assert!(
+                spec.queue_limit.is_none(),
+                "submit_batch ignores queue_limit"
+            );
+            let payload = spec.payload.to_string();
+            db_items.push(BatchEnqueueItem {
+                kind: spec.kind.to_owned(),
+                dedupe_key: spec.dedupe_key,
+                payload: payload.clone(),
+            });
+            meta.push((
+                About {
+                    kind: spec.kind.to_owned(),
+                    payload,
+                },
+                spec.lane,
+                spec.timeout,
+                job,
+            ));
+        }
+        let entries = match tasks::enqueue_batch(&self.0.db, &db_items, now_ms()).await? {
+            BatchEnqueued::Committed(entries) => entries,
+            BatchEnqueued::CommitUnknown {
+                entries,
+                xid,
+                error,
+            } => {
+                let first_id = entries.first().map_or(0, |(id, _)| *id);
+                if !self.wait_for_enqueue_commit(first_id, &xid, &error).await {
+                    return Err(SubmitError::Db(error));
+                }
+                entries
+            }
+        };
+        let mut light_batch = Vec::new();
+        let mut submitted = Vec::with_capacity(entries.len());
+        for ((id, created), (about, lane, timeout, job)) in entries.into_iter().zip(meta) {
+            submitted.push(Submitted { id, created });
+            if !created {
+                continue;
+            }
+            if lane == Lane::Light {
+                light_batch.push((id, about, timeout, job));
+            } else {
+                self.spawn(id, about, lane, timeout, job);
+            }
+        }
+        if !light_batch.is_empty() {
+            self.enqueue_light(light_batch);
+        }
+        Ok(submitted)
+    }
+
     async fn wait_for_enqueue_commit(&self, id: i64, xid: &str, error: &sqlx::Error) -> bool {
         let status = tokio::time::timeout(
             ENQUEUE_COMMIT_WAIT,
-            self.0
-                .shutdown
-                .run_until_cancelled(self.retry_task_state(id, || async {
+            self.0.shutdown.run_until_cancelled(self.retry_task_state(
+                id,
+                &self.0.shutdown,
+                || async {
                     let status = tasks::enqueue_commit_status(&self.0.db, xid).await?;
                     Ok(
                         matches!(status, CommitStatus::Committed | CommitStatus::Aborted)
                             .then_some(status),
                     )
-                })),
+                },
+            )),
         )
         .await
         .ok()
@@ -348,6 +499,7 @@ impl Scheduler {
         F: Fn(&TaskRow) -> Option<(Lane, Option<Duration>, Job)>,
     {
         self.prune_rows().await;
+        let _admitting = self.0.scan_admission.read().await;
         let recovered = tasks::recover(&self.0.db, now_ms()).await?;
         for row in recovered.interrupted {
             let about = About {
@@ -454,26 +606,48 @@ impl Scheduler {
 
     /// Cancels the task's runner, if one is registered.
     fn cancel_runner(&self, id: i64) -> bool {
-        let token = self.registry().tasks.get_mut(&id).map(|live| {
-            live.by_caller = true;
-            live.cancel.clone()
-        });
-        token.map(|token| token.cancel()).is_some()
+        let hold = self.0.tracker.token();
+        let found = {
+            let mut registry = self.registry();
+            registry.tasks.get_mut(&id).map(|live| {
+                live.by_caller = true;
+                live.cancel.clone()
+            })
+        };
+        let Some(token) = found else {
+            return false;
+        };
+        if let Some(token) = token {
+            token.cancel();
+            return true;
+        }
+        if let Some(item) = self.0.light.remove(id) {
+            self.spawn_light_cancel(item.id, item.about, Some(hold));
+        }
+        true
     }
 
     /// Cancels the task's runner if one has registered, and otherwise adds
     /// a mark that the next runner for it takes. Runners register under the
     /// same lock, so none slips in between the check and the mark.
     fn mark_or_cancel(&self, id: i64) -> bool {
+        let hold = self.0.tracker.token();
         let mut registry = self.registry();
-        let token = registry.tasks.get_mut(&id).map(|live| {
+        let found = registry.tasks.get_mut(&id).map(|live| {
             live.by_caller = true;
             live.cancel.clone()
         });
-        match token {
-            Some(token) => {
+        match found {
+            Some(Some(token)) => {
                 drop(registry);
                 token.cancel();
+                true
+            }
+            Some(None) => {
+                drop(registry);
+                if let Some(item) = self.0.light.remove(id) {
+                    self.spawn_light_cancel(item.id, item.about, Some(hold));
+                }
                 true
             }
             None => {
@@ -572,6 +746,8 @@ impl Scheduler {
     /// drain, and no queued task starts in the meantime.
     pub fn begin_shutdown(&self) {
         self.0.shutdown.cancel();
+        let queued = self.0.light.close_and_drain();
+        self.settle_closed_light(queued);
         self.0.tracker.close();
     }
 
@@ -580,6 +756,27 @@ impl Scheduler {
     /// connection before it stops.
     pub async fn shutting_down(&self) {
         self.0.shutdown.cancelled().await;
+    }
+
+    pub(crate) fn is_shutting_down(&self) -> bool {
+        self.0.shutdown.is_cancelled()
+    }
+
+    /// Runs a short best-effort background task tracked by this scheduler so
+    /// graceful shutdown cancels and waits for it before closing database pools.
+    pub(crate) fn spawn_background(
+        &self,
+        work: impl std::future::Future<Output = ()> + Send + 'static,
+    ) {
+        let hold = self.0.tracker.token();
+        if self.0.shutdown.is_cancelled() || self.0.tracker.is_closed() {
+            return;
+        }
+        let shutdown = self.0.shutdown.clone();
+        self.spawn_tracked(async move {
+            let _hold = hold;
+            let _ = shutdown.run_until_cancelled_owned(work).await;
+        });
     }
 
     /// The scan lane's slot, if no scan holds it. Work that must not
@@ -593,6 +790,17 @@ impl Scheduler {
     /// once the running scan ends. `None` for any other task.
     pub fn queue_position(&self, id: i64) -> Option<usize> {
         self.0.scan.position(id)
+    }
+
+    /// Snapshot of every queued scan's 1-based position.
+    pub fn scan_positions(&self) -> HashMap<i64, usize> {
+        self.0.scan.positions()
+    }
+
+    /// Waits for any in-flight scan enqueue or recovery to finish registering
+    /// its queued scan row in `ScanQueue`.
+    pub async fn sync_scan_queue(&self) {
+        let _ = self.0.scan_admission.write().await;
     }
 
     /// Moves a queued scan to the front of the scan lane. The running scan
@@ -666,12 +874,16 @@ impl Scheduler {
     fn gate(&self, id: i64, lane: Lane) -> Gate {
         match lane {
             Lane::Heavy => Gate::Shared(Arc::clone(&self.0.heavy)),
-            Lane::Light => Gate::Shared(Arc::clone(&self.0.light)),
+            Lane::Light => unreachable!("light lane is scheduled through LightQueue"),
             Lane::Scan => Gate::Scan(self.0.scan.join(id)),
         }
     }
 
     fn spawn(&self, id: i64, about: About, lane: Lane, timeout: Option<Duration>, job: Job) {
+        if lane == Lane::Light {
+            self.enqueue_light(vec![(id, about, timeout, job)]);
+            return;
+        }
         let cancel = self.0.shutdown.child_token();
         let by_caller = {
             let mut registry = self.registry();
@@ -679,7 +891,7 @@ impl Scheduler {
             registry.tasks.insert(
                 id,
                 Live {
-                    cancel: cancel.clone(),
+                    cancel: Some(cancel.clone()),
                     by_caller,
                 },
             );
@@ -700,6 +912,172 @@ impl Scheduler {
                 this.forget_finished(id).await;
             }
         });
+    }
+
+    fn enqueue_light(&self, items: Vec<(i64, About, Option<Duration>, Job)>) {
+        if items.is_empty() {
+            return;
+        }
+        let mut early_cancelled = Vec::new();
+        let mut to_queue = Vec::with_capacity(items.len());
+        {
+            let mut registry = self.registry();
+            for (id, about, timeout, job) in items {
+                if registry.early.remove(&id).is_some() {
+                    registry.tasks.insert(
+                        id,
+                        Live {
+                            cancel: None,
+                            by_caller: true,
+                        },
+                    );
+                    early_cancelled.push((id, about));
+                } else {
+                    registry.tasks.insert(
+                        id,
+                        Live {
+                            cancel: None,
+                            by_caller: false,
+                        },
+                    );
+                    to_queue.push(QueuedLight {
+                        id,
+                        about,
+                        timeout,
+                        job,
+                    });
+                }
+            }
+        }
+        for (id, about) in early_cancelled {
+            self.spawn_light_cancel(id, about, None);
+        }
+        if to_queue.is_empty() {
+            return;
+        }
+        let (spawn_workers, closed_items) = {
+            let mut state = self.0.light.state.lock().expect("light queue poisoned");
+            if state.closed {
+                (0, to_queue)
+            } else {
+                state.queue.extend(to_queue);
+                let avail = self.0.light.max_workers.saturating_sub(state.workers);
+                let need = state.queue.len().min(avail);
+                state.workers += need;
+                (need, Vec::new())
+            }
+        };
+        for _ in 0..spawn_workers {
+            let this = self.clone();
+            self.spawn_tracked(async move {
+                this.run_light_worker().await;
+            });
+        }
+        self.settle_closed_light(closed_items);
+    }
+
+    /// Settles light tasks drained on shutdown (or rejected by a closed
+    /// `LightQueue`). Under one `registry` lock, tasks not cancelled by a
+    /// caller are removed so they stay `queued` in the DB and any later
+    /// `cancel()` falls through to `tasks::cancel_queued`; tasks already
+    /// marked `by_caller` stay registered until their cancel task finishes.
+    fn settle_closed_light(&self, items: Vec<QueuedLight>) {
+        if items.is_empty() {
+            return;
+        }
+        let mut to_cancel = Vec::new();
+        {
+            let mut registry = self.registry();
+            for item in items {
+                let by_caller = registry
+                    .tasks
+                    .get(&item.id)
+                    .is_some_and(|live| live.by_caller);
+                if by_caller {
+                    to_cancel.push(item);
+                } else {
+                    registry.tasks.remove(&item.id);
+                }
+            }
+        }
+        for item in to_cancel {
+            self.spawn_light_cancel(item.id, item.about, None);
+        }
+    }
+
+    fn spawn_light_cancel(&self, id: i64, about: About, hold: Option<TaskTrackerToken>) {
+        let this = self.clone();
+        self.spawn_tracked(async move {
+            let _hold = hold;
+            {
+                let _live = LiveTaskGuard {
+                    scheduler: this.clone(),
+                    id,
+                };
+                this.end(id, &about, EndState::Cancelled, None, None).await;
+            }
+            this.forget_finished(id).await;
+        });
+    }
+
+    async fn run_light_worker(&self) {
+        let mut worker_guard = LightWorkerGuard {
+            scheduler: self.clone(),
+            normal_exit: false,
+        };
+        loop {
+            let item = {
+                let mut state = self.0.light.state.lock().expect("light queue poisoned");
+                match state.queue.pop_front() {
+                    Some(item) => item,
+                    None => {
+                        state.workers -= 1;
+                        worker_guard.normal_exit = true;
+                        return;
+                    }
+                }
+            };
+            let id = item.id;
+            let action = {
+                let mut registry = self.registry();
+                match registry.tasks.get_mut(&id) {
+                    Some(live) if live.by_caller => LightAction::Cancel,
+                    Some(_) if self.0.shutdown.is_cancelled() => {
+                        registry.tasks.remove(&id);
+                        LightAction::StayQueued
+                    }
+                    Some(live) => {
+                        let token = self.0.shutdown.child_token();
+                        live.cancel = Some(token.clone());
+                        LightAction::Run(token)
+                    }
+                    None => LightAction::StayQueued,
+                }
+            };
+            let ended = match action {
+                LightAction::Run(cancel) => {
+                    let _live = LiveTaskGuard {
+                        scheduler: self.clone(),
+                        id,
+                    };
+                    self.run_acquired(id, &item.about, None, item.timeout, item.job, cancel)
+                        .await
+                }
+                LightAction::Cancel => {
+                    let _live = LiveTaskGuard {
+                        scheduler: self.clone(),
+                        id,
+                    };
+                    self.end(id, &item.about, EndState::Cancelled, None, None)
+                        .await;
+                    true
+                }
+                LightAction::StayQueued => false,
+            };
+            if ended {
+                self.forget_finished(id).await;
+            }
+        }
     }
 
     /// A task cancelled before it started. At shutdown it stays queued and
@@ -743,7 +1121,7 @@ impl Scheduler {
     ) {
         let db = &self.0.db;
         let ended = self
-            .persist(id, || {
+            .persist_during_shutdown(id, || {
                 tasks::finish(db, id, state, result, message, now_ms())
             })
             .await;
@@ -761,12 +1139,32 @@ impl Scheduler {
         F: Fn() -> Fut,
         Fut: std::future::Future<Output = Result<T, sqlx::Error>>,
     {
-        self.retry_task_state(id, || async { write().await.map(Some) })
+        self.retry_task_state(id, &self.0.shutdown, || async { write().await.map(Some) })
             .await
     }
 
+    /// Like [`Self::persist`], but keeps retrying transient database errors
+    /// across graceful shutdown until [`Inner::force_shutdown`] fires. Used for
+    /// `unstart` and `finish`, which commonly run after `shutdown` is already
+    /// cancelled.
+    async fn persist_during_shutdown<T, F, Fut>(&self, id: i64, write: F) -> Option<T>
+    where
+        F: Fn() -> Fut,
+        Fut: std::future::Future<Output = Result<T, sqlx::Error>>,
+    {
+        self.retry_task_state(id, &self.0.force_shutdown, || async {
+            write().await.map(Some)
+        })
+        .await
+    }
+
     /// A successful read can still be pending, such as an in-progress commit.
-    async fn retry_task_state<T, F, Fut>(&self, id: i64, query: F) -> Option<T>
+    async fn retry_task_state<T, F, Fut>(
+        &self,
+        id: i64,
+        stop: &CancellationToken,
+        query: F,
+    ) -> Option<T>
     where
         F: Fn() -> Fut,
         Fut: std::future::Future<Output = Result<Option<T>, sqlx::Error>>,
@@ -782,7 +1180,7 @@ impl Scheduler {
             }
             tokio::select! {
                 () = tokio::time::sleep(delay) => {}
-                () = self.0.shutdown.cancelled() => return None,
+                () = stop.cancelled() => return None,
             }
             delay = (delay * 2).min(Duration::from_secs(30));
         }
@@ -801,7 +1199,6 @@ impl Scheduler {
         job: Job,
         cancel: CancellationToken,
     ) -> bool {
-        let db = &self.0.db;
         // The gate lives to the end of this function, so a cancelled scan
         // keeps its queue place until its row has ended.
         let mut gate = gate;
@@ -815,6 +1212,20 @@ impl Scheduler {
         let Some(slot) = permit else {
             return self.end_unstarted(id, about).await;
         };
+        self.run_acquired(id, about, Some(slot), timeout, job, cancel)
+            .await
+    }
+
+    async fn run_acquired(
+        &self,
+        id: i64,
+        about: &About,
+        slot: Option<Slot>,
+        timeout: Option<Duration>,
+        job: Job,
+        cancel: CancellationToken,
+    ) -> bool {
+        let db = &self.0.db;
         if cancel.is_cancelled() {
             return self.end_unstarted(id, about).await;
         }
@@ -824,7 +1235,9 @@ impl Scheduler {
         }
         // Right after the write, so the scans behind it move up even when a
         // cancel below still waits for its own write.
-        slot.started();
+        if let Some(slot) = &slot {
+            slot.started();
+        }
         // A cancel that arrived during the database write still wins. The job
         // has not run, so a shutdown puts the task back in the queue.
         if cancel.is_cancelled() {
@@ -833,8 +1246,16 @@ impl Scheduler {
                 return true;
             }
             // Back to queued first, so that a cancel arriving after the
-            // runner is gone finds a queued row to cancel.
-            self.persist(id, || tasks::unstart(db, id, now_ms())).await;
+            // runner is gone finds a queued row to cancel. `shutdown` is
+            // already cancelled here, so retry transient DB errors until
+            // forced shutdown rather than giving up after one attempt.
+            if self
+                .persist_during_shutdown(id, || tasks::unstart(db, id, now_ms()))
+                .await
+                .is_none()
+            {
+                return false;
+            }
             if self.stay_queued(id) {
                 return false;
             }
@@ -888,6 +1309,72 @@ impl Scheduler {
         self.end(id, about, state, result.as_deref(), message.as_deref())
             .await;
         true
+    }
+}
+
+enum LightAction {
+    Run(CancellationToken),
+    Cancel,
+    StayQueued,
+}
+
+/// Removes `id` from `registry.tasks` on normal exit, panic unwind, or
+/// forced-shutdown cancellation drop.
+struct LiveTaskGuard {
+    scheduler: Scheduler,
+    id: i64,
+}
+
+impl Drop for LiveTaskGuard {
+    fn drop(&mut self) {
+        let mut registry = self
+            .scheduler
+            .0
+            .live
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        registry.tasks.remove(&self.id);
+    }
+}
+
+/// Releases a `LightQueue` worker slot if a worker unwinds or is dropped
+/// abnormally, spawning a replacement if queued light tasks remain.
+struct LightWorkerGuard {
+    scheduler: Scheduler,
+    normal_exit: bool,
+}
+
+impl Drop for LightWorkerGuard {
+    fn drop(&mut self) {
+        if self.normal_exit {
+            return;
+        }
+        let spawn_replacement = {
+            let mut state = self
+                .scheduler
+                .0
+                .light
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            state.workers = state.workers.saturating_sub(1);
+            if !state.closed
+                && !state.queue.is_empty()
+                && state.workers < self.scheduler.0.light.max_workers
+                && !self.scheduler.0.force_shutdown.is_cancelled()
+            {
+                state.workers += 1;
+                true
+            } else {
+                false
+            }
+        };
+        if spawn_replacement {
+            let this = self.scheduler.clone();
+            self.scheduler.spawn_tracked(async move {
+                this.run_light_worker().await;
+            });
+        }
     }
 }
 

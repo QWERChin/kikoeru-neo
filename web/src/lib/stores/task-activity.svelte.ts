@@ -66,7 +66,11 @@ export class TaskActivity {
 			]);
 			if (request !== this.#requests) return;
 			this.probes = countProbes(queued, running);
-			this.scans = [...runningScans, ...queuedScans]
+			// Deduplicate across queued/running in case a scan moved between pages or states.
+			const byId = new Map<number, TaskSnapshot>();
+			for (const task of queuedScans) byId.set(task.id, task);
+			for (const task of runningScans) byId.set(task.id, task);
+			this.scans = [...byId.values()]
 				.sort((a, b) => b.created_at - a.created_at || b.id - a.id);
 		} catch {
 			// Keeps the last counts. The task list below shows its own errors.
@@ -76,11 +80,15 @@ export class TaskActivity {
 	async #scans(state: TaskState): Promise<TaskSnapshot[]> {
 		// Scanning can queue thousands of probes. Exclude them from discovery,
 		// but read every remaining page so other task kinds cannot hide scans.
-		const scans: TaskSnapshot[] = [];
+		const scans = new Map<number, TaskSnapshot>();
 		for (let page = 1; ; page++) {
 			const result = await this.#deps.listTasks({ state, exclude_kind: 'probe', page, page_size: ACTIVITY_PAGE_SIZE });
-			scans.push(...result.items.filter((t) => t.kind === 'scan'));
-			if (page * ACTIVITY_PAGE_SIZE >= result.total) return scans;
+			for (const task of result.items) {
+				if (task.kind === 'scan') scans.set(task.id, task);
+			}
+			if (result.items.length === 0 || page * ACTIVITY_PAGE_SIZE >= result.total) {
+				return [...scans.values()];
+			}
 		}
 	}
 

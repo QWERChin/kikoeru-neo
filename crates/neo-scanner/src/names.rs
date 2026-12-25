@@ -1,9 +1,7 @@
 //! What the scanner derives from a raw path: the work code in a directory
 //! name, display text, a natural sort key and the track kind.
 
-use unicode_normalization::UnicodeNormalization;
-
-const CODE_PREFIXES: [&str; 3] = ["RJ", "BJ", "VJ"];
+use unicode_normalization::{IsNormalized, UnicodeNormalization, is_nfc_quick};
 
 /// The first `RJ`, `BJ` or `VJ` code with 6 to 8 digits in a directory
 /// name, normalized the way DLsite writes it: numbers from 1000000 on have
@@ -16,28 +14,44 @@ pub fn work_code(name: &str) -> Option<String> {
 /// Every code in `name`, in order and normalized like [`work_code`].
 pub fn work_codes(name: &str) -> impl Iterator<Item = String> + '_ {
     let bytes = name.as_bytes();
-    (0..bytes.len().saturating_sub(2)).filter_map(move |i| {
-        let prefix = name
-            .get(i..i + 2)
-            .map(str::to_ascii_uppercase)
-            .filter(|p| CODE_PREFIXES.contains(&p.as_str()))?;
+    (0..bytes.len().saturating_sub(7)).filter_map(move |i| {
+        let first = bytes[i];
+        let prefix = match first {
+            b'R' | b'r' => 'R',
+            b'B' | b'b' => 'B',
+            b'V' | b'v' => 'V',
+            _ => return None,
+        };
+        if !matches!(bytes[i + 1], b'J' | b'j') {
+            return None;
+        }
         // A letter before the prefix makes it part of a longer word.
         if i > 0 && bytes[i - 1].is_ascii_alphabetic() {
             return None;
         }
-        let digits = bytes[i + 2..]
-            .iter()
-            .take_while(|b| b.is_ascii_digit())
-            .count();
-        if !(6..=8).contains(&digits) {
+        let mut digits = 0usize;
+        let mut n = 0u64;
+        for &b in &bytes[i + 2..] {
+            if !b.is_ascii_digit() {
+                break;
+            }
+            digits += 1;
+            if digits <= 8 {
+                n = n * 10 + u64::from(b - b'0');
+            } else {
+                return None;
+            }
+        }
+        if !(6..=8).contains(&digits) || n == 0 {
             return None;
         }
-        let n = name[i + 2..i + 2 + digits]
-            .parse::<u64>()
-            .ok()
-            .filter(|n| *n > 0)?;
         let width = if n >= 1_000_000 { 8 } else { 6 };
-        Some(format!("{prefix}{n:0width$}"))
+        let mut out = String::with_capacity(2 + width);
+        out.push(prefix);
+        out.push('J');
+        use std::fmt::Write;
+        let _ = write!(out, "{n:0width$}");
+        Some(out)
     })
 }
 
@@ -50,6 +64,18 @@ pub fn work_codes(name: &str) -> impl Iterator<Item = String> + '_ {
 /// a UTF-8 directory must not drag the directory name into GBK too, or the
 /// file would show up under a different directory than its siblings.
 pub fn display_text(raw: &[u8]) -> String {
+    // ASCII is valid UTF-8 and already NFC, avoiding component splits and
+    // Unicode normalization tables on the dominant fast path.
+    if raw.is_ascii() {
+        // SAFETY: ASCII bytes are always valid UTF-8.
+        return unsafe { String::from_utf8_unchecked(raw.to_vec()) };
+    }
+    if let Ok(s) = std::str::from_utf8(raw) {
+        if is_nfc_quick(s.chars()) == IsNormalized::Yes {
+            return s.to_owned();
+        }
+        return s.nfc().collect();
+    }
     raw.split(|b| *b == b'/')
         .map(decode_component)
         .collect::<Vec<_>>()
@@ -76,23 +102,39 @@ fn decode_component(raw: &[u8]) -> String {
 /// zeros, and letters are lowercased. Files in one directory share its
 /// prefix, so they stay together.
 pub fn sort_key(display: &str) -> String {
-    let mut key = String::with_capacity(display.len() + 8);
-    let mut chars = display.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c.is_ascii_digit() {
-            let mut digits = String::from(c);
-            while let Some(d) = chars.peek().copied().filter(char::is_ascii_digit) {
-                digits.push(d);
-                chars.next();
+    let bytes = display.as_bytes();
+    let mut key = String::with_capacity(bytes.len() + 8);
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_digit() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
             }
-            let trimmed = digits.trim_start_matches('0');
-            let trimmed = if trimmed.is_empty() { "0" } else { trimmed };
+            // Strip leading ASCII zeros, keeping a single '0' if all zeros.
+            let mut nz = start;
+            while nz < i && bytes[nz] == b'0' {
+                nz += 1;
+            }
+            let trimmed = if nz == i { "0" } else { &display[nz..i] };
             // Runs longer than 99 digits are not track numbers; cap the
             // length field so the key stays well formed.
-            key.push_str(&format!("{:02}", trimmed.len().min(99)));
+            let len = trimmed.len().min(99);
+            key.push((b'0' + (len / 10) as u8) as char);
+            key.push((b'0' + (len % 10) as u8) as char);
             key.push_str(trimmed);
+        } else if b < 0x80 {
+            key.push(b.to_ascii_lowercase() as char);
+            i += 1;
         } else {
-            key.extend(c.to_lowercase());
+            let ch = display[i..].chars().next().expect("valid UTF-8");
+            i += ch.len_utf8();
+            if ch.is_lowercase() {
+                key.push(ch);
+            } else {
+                key.extend(ch.to_lowercase());
+            }
         }
     }
     key
@@ -122,18 +164,31 @@ impl Kind {
 
     /// Decided by extension only. ffprobe confirms the codec later.
     pub fn of(name: &str) -> Self {
-        let ext = name
-            .rsplit_once('.')
-            .map(|(_, e)| e.to_ascii_lowercase())
-            .unwrap_or_default();
-        match ext.as_str() {
-            "mp3" | "wav" | "flac" | "m4a" | "aac" | "ogg" | "oga" | "opus" | "wma" | "ape"
-            | "aif" | "aiff" | "alac" | "dsf" | "tta" | "wv" => Self::Audio,
-            "mp4" | "m4v" | "mkv" | "webm" | "avi" | "mov" | "wmv" | "flv" | "ts" | "mpg"
-            | "mpeg" => Self::Video,
-            "lrc" | "srt" | "vtt" | "ass" | "ssa" => Self::Subtitle,
-            "jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp" => Self::Image,
-            "txt" | "md" | "html" | "htm" | "pdf" => Self::Text,
+        Self::of_bytes(name.as_bytes())
+    }
+
+    /// Extension classification directly on raw path bytes, avoiding display
+    /// text decoding when only the kind is needed.
+    pub fn of_bytes(raw: &[u8]) -> Self {
+        let Some(dot) = raw.iter().rposition(|&b| b == b'.') else {
+            return Self::Other;
+        };
+        let ext = &raw[dot + 1..];
+        if ext.is_empty() || ext.len() > 4 {
+            return Self::Other;
+        }
+        let mut lower = [0u8; 4];
+        for (dst, &src) in lower.iter_mut().zip(ext) {
+            *dst = src.to_ascii_lowercase();
+        }
+        match &lower[..ext.len()] {
+            b"mp3" | b"wav" | b"flac" | b"m4a" | b"aac" | b"ogg" | b"oga" | b"opus" | b"wma"
+            | b"ape" | b"aif" | b"aiff" | b"alac" | b"dsf" | b"tta" | b"wv" => Self::Audio,
+            b"mp4" | b"m4v" | b"mkv" | b"webm" | b"avi" | b"mov" | b"wmv" | b"flv" | b"ts"
+            | b"mpg" | b"mpeg" => Self::Video,
+            b"lrc" | b"srt" | b"vtt" | b"ass" | b"ssa" => Self::Subtitle,
+            b"jpg" | b"jpeg" | b"png" | b"gif" | b"webp" | b"bmp" => Self::Image,
+            b"txt" | b"md" | b"html" | b"htm" | b"pdf" => Self::Text,
             _ => Self::Other,
         }
     }

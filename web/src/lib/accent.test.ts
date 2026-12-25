@@ -1,25 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { ACCENTS, applyAccent, cachedAccent, isAccent, type AccentStorage } from './accent';
-
-function memoryStorage(initial: Record<string, string> = {}): AccentStorage & { data: Record<string, string> } {
-	const data = { ...initial };
-	return {
-		data,
-		getItem: (key) => data[key] ?? null,
-		setItem: (key, value) => {
-			data[key] = value;
-		}
-	};
-}
-
-const throwing: AccentStorage = {
-	getItem: () => {
-		throw new Error('blocked');
-	},
-	setItem: () => {
-		throw new Error('blocked');
-	}
-};
+import { ACCENTS, applyAccent, cachedAccent, isAccent } from './accent';
+import { memoryStorage, throwingStorage as throwing } from './test/storage';
 
 // The suite runs in Node, so a plain object stands in for <html>.
 const fakeRoot = () => ({ dataset: {} as DOMStringMap }) as HTMLElement;

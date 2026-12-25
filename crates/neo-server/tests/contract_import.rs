@@ -3,10 +3,12 @@
 //! scripts read them (book/src/contract.md, "导入的 JSON 输出").
 
 mod common;
+mod legacy_support;
 
 use std::{fs, path::Path, process::Command};
 
 use common::{assert_same_shape, assert_same_shape_with_nullable, sample_in};
+use legacy_support::create_old_db;
 use serde_json::Value;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 
@@ -41,20 +43,11 @@ fn assert_preflight_shape(body: &Value, sample: &Value) {
 /// with one media library, and that library's folder on this machine.
 async fn install(dir: &Path) {
     let old = dir.join("old");
-    for sub in ["sqlite", "covers", "config"] {
+    for sub in ["covers", "config"] {
         fs::create_dir_all(old.join(sub)).unwrap();
     }
     fs::create_dir_all(dir.join("voice")).unwrap();
-    let pool = SqlitePoolOptions::new()
-        .connect_with(
-            SqliteConnectOptions::new()
-                .filename(old.join("sqlite/db.sqlite3"))
-                .create_if_missing(true),
-        )
-        .await
-        .unwrap();
-    sqlx::raw_sql(OLD).execute(&pool).await.unwrap();
-    pool.close().await;
+    create_old_db(&old, OLD).await;
     fs::write(old.join("covers/RJ123456_img_main.jpg"), "jpeg").unwrap();
     fs::write(
         old.join("config/config.json"),

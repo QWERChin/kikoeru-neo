@@ -171,15 +171,12 @@ export class ProgressReporter {
 
 	#enqueuePut(workId: number, body: ProgressRequest, keepalive: boolean): void {
 		this.#lastQueuedAt = this.#deps.now();
-		const waiting = this.#queue.find(
-			(op): op is Extract<Op, { kind: 'put' }> =>
-				op.kind === 'put' && op.workId === workId
-		);
+		const tail = this.#queue.at(-1);
 		// Replace the whole body, including its identity: an unload bypass may
 		// still be using the previous body.
-		if (waiting && this.#queue.indexOf(waiting) === this.#queue.length - 1) {
-			waiting.body = body;
-			waiting.keepalive ||= keepalive;
+		if (tail?.kind === 'put' && tail.workId === workId) {
+			tail.body = body;
+			tail.keepalive ||= keepalive;
 			return;
 		}
 		this.#enqueue({ kind: 'put', workId, body, keepalive });

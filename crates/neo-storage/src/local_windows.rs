@@ -11,28 +11,13 @@
 use std::{
     fs::{self, File, Metadata},
     io,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::Arc,
-    time::UNIX_EPOCH,
 };
 
-use crate::{Access, Entry, EntryKind, LocalFile, RawPath, Source, Storage, StorageError};
-
-#[derive(Debug, Clone)]
-pub struct LocalStorage {
-    root: PathBuf,
-}
+use crate::{Entry, EntryKind, LocalFile, LocalStorage, RawPath, StorageError, unix_ms};
 
 impl LocalStorage {
-    /// `root` must be absolute. A root that is missing now may appear later.
-    pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
-    }
-
-    pub fn root(&self) -> &Path {
-        &self.root
-    }
-
     fn canonical_root(&self) -> Result<PathBuf, StorageError> {
         fs::canonicalize(&self.root)
             .map_err(|e| StorageError::Unavailable(format!("{}: {e}", self.root.display())))
@@ -122,7 +107,7 @@ impl LocalStorage {
         Ok((handle, meta))
     }
 
-    fn list_blocking(&self, dir: &RawPath) -> Result<Vec<Entry>, StorageError> {
+    pub(crate) fn list_blocking(&self, dir: &RawPath) -> Result<Vec<Entry>, StorageError> {
         let (handle, meta) = self.open_checked(dir)?;
         if !meta.is_dir() {
             return Err(StorageError::NotFound);
@@ -136,12 +121,12 @@ impl LocalStorage {
         Ok(entries)
     }
 
-    fn stat_blocking(&self, rel: &RawPath) -> Result<Entry, StorageError> {
+    pub(crate) fn stat_blocking(&self, rel: &RawPath) -> Result<Entry, StorageError> {
         let (_, meta) = self.open_checked(rel)?;
         Ok(entry(rel.file_name().unwrap_or_default().to_vec(), &meta))
     }
 
-    fn file_blocking(&self, rel: &RawPath) -> Result<LocalFile, StorageError> {
+    pub(crate) fn file_blocking(&self, rel: &RawPath) -> Result<LocalFile, StorageError> {
         let (file, meta) = self.open_checked(rel)?;
         if !meta.is_file() {
             return Err(StorageError::NotFound);
@@ -153,43 +138,6 @@ impl LocalStorage {
             size: found.size.unwrap_or(0),
             mtime_ms: found.mtime_ms,
         })
-    }
-
-    async fn blocking<T: Send + 'static>(
-        &self,
-        f: impl FnOnce(&Self) -> Result<T, StorageError> + Send + 'static,
-    ) -> Result<T, StorageError> {
-        let this = self.clone();
-        tokio::task::spawn_blocking(move || f(&this))
-            .await
-            .map_err(|e| StorageError::Unavailable(format!("blocking task failed: {e}")))?
-    }
-}
-
-#[async_trait::async_trait]
-impl Storage for LocalStorage {
-    async fn list(&self, dir: &RawPath) -> Result<Vec<Entry>, StorageError> {
-        let dir = dir.clone();
-        self.blocking(move |s| s.list_blocking(&dir)).await
-    }
-
-    async fn stat(&self, path: &RawPath) -> Result<Entry, StorageError> {
-        let path = path.clone();
-        self.blocking(move |s| s.stat_blocking(&path)).await
-    }
-
-    async fn source(&self, path: &RawPath) -> Result<Source, StorageError> {
-        let path = path.clone();
-        self.blocking(move |s| s.file_blocking(&path))
-            .await
-            .map(Source::LocalFile)
-    }
-
-    async fn access(&self, path: &RawPath) -> Result<Access, StorageError> {
-        let path = path.clone();
-        self.blocking(move |s| s.file_blocking(&path))
-            .await
-            .map(Access::ServeLocal)
     }
 }
 
@@ -327,11 +275,7 @@ fn entry(name: Vec<u8>, meta: &Metadata) -> Entry {
     } else {
         EntryKind::Other
     };
-    let mtime_ms = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .and_then(|d| i64::try_from(d.as_millis()).ok());
+    let mtime_ms = meta.modified().ok().and_then(unix_ms);
     Entry {
         name,
         kind,

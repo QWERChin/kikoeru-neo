@@ -1,25 +1,10 @@
 import { expect, test, type Page } from '@playwright/test';
-
-async function signIn(page: Page) {
-	await page.goto('/login');
-	await page.getByRole('textbox', { name: '用户名' }).fill('admin');
-	await page.getByLabel('密码').fill('any password');
-	await page.getByRole('button', { name: '登录' }).click();
-	await expect(page.getByRole('heading', { name: '资料库', level: 1 })).toBeVisible();
-}
-
-async function openSettings(page: Page) {
-	await page.locator('a[href="/settings"]:visible').first().click();
-	await expect(page.getByRole('heading', { name: '设置', level: 1 })).toBeVisible();
-}
+import { mockRequests, openSettingsLink as openSettings, signIn } from './helpers';
 
 const rootAccent = (page: Page) => page.evaluate(() => document.documentElement.dataset.accent ?? null);
 const accentText = (page: Page) =>
 	page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue('--accent-text').trim());
-const putBodies = (page: Page) =>
-	page.evaluate(
-		() => (globalThis as { __kikoeruMockRequests?: Record<string, number> }).__kikoeruMockRequests?.['PUT /me/settings'] ?? 0
-	);
+const putBodies = (page: Page) => mockRequests(page, 'PUT /me/settings');
 
 test('picking an accent recolours the app, saves it and survives a reload', async ({ page }) => {
 	await signIn(page);

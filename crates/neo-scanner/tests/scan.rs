@@ -73,18 +73,30 @@ impl Lib {
 
     async fn scan(&self, root: &str, order: &[&str]) -> Result<Summary, ScanError> {
         let storage = LocalStorage::new(self.path(root));
+        self.scan_with(root, &storage, order, &NoObserver, NOW)
+            .await
+    }
+
+    async fn scan_with(
+        &self,
+        root: &str,
+        storage: &dyn neo_storage::Storage,
+        order: &[&str],
+        observer: &dyn Observer,
+        now: i64,
+    ) -> Result<Summary, ScanError> {
         let order: Vec<String> = order.iter().map(|s| (*s).to_owned()).collect();
         scan_root(
             &self.db,
             &Root {
                 id: root,
-                storage: &storage,
+                storage,
                 probe_after_scan: true,
                 skip_unchanged: false,
             },
             &order,
-            &NoObserver,
-            NOW,
+            observer,
+            now,
         )
         .await
     }
@@ -510,19 +522,7 @@ async fn a_cancelled_scan_hands_over_the_probes_it_found() {
     lib.write("a/RJ654321/01.mp3", b"two");
     let storage = LocalStorage::new(lib.path("a"));
     let observer = CancelAfterFirstProbe::default();
-    let result = scan_root(
-        &lib.db,
-        &Root {
-            id: "a",
-            storage: &storage,
-            probe_after_scan: true,
-            skip_unchanged: false,
-        },
-        &["a".to_owned()],
-        &observer,
-        NOW,
-    )
-    .await;
+    let result = lib.scan_with("a", &storage, &["a"], &observer, NOW).await;
     assert!(matches!(result, Err(ScanError::Cancelled)));
     let probed = observer.probed.lock().unwrap().clone();
     assert_eq!(probed.len(), 1);
@@ -585,19 +585,9 @@ async fn a_cancelled_scan_still_settles_duplicates() {
     lib.write("a/z/RJ123456/01.mp3", b"now a different file");
     let storage = LocalStorage::new(lib.path("a"));
     let observer = CancelAfterFirstProbe::default();
-    let result = scan_root(
-        &lib.db,
-        &Root {
-            id: "a",
-            storage: &storage,
-            probe_after_scan: true,
-            skip_unchanged: false,
-        },
-        &["a".to_owned()],
-        &observer,
-        NOW + 1,
-    )
-    .await;
+    let result = lib
+        .scan_with("a", &storage, &["a"], &observer, NOW + 1)
+        .await;
     assert!(matches!(result, Err(ScanError::Cancelled)));
     assert_eq!(
         lib.i64("SELECT COUNT(*) FROM tracks WHERE duplicate_of IS NOT NULL")
@@ -661,19 +651,9 @@ async fn a_cancelled_scan_promotes_copies_of_lost_locations() {
     lib.write("a/RJ654321/01.mp3", b"first work in a, changed");
     let storage = LocalStorage::new(lib.path("a"));
     let observer = CancelAfterFirstProbe::default();
-    let result = scan_root(
-        &lib.db,
-        &Root {
-            id: "a",
-            storage: &storage,
-            probe_after_scan: true,
-            skip_unchanged: false,
-        },
-        &order.map(str::to_owned),
-        &observer,
-        NOW + 1,
-    )
-    .await;
+    let result = lib
+        .scan_with("a", &storage, &order, &observer, NOW + 1)
+        .await;
     assert!(matches!(result, Err(ScanError::Cancelled)));
     assert!(
         testing::value::<bool>(
@@ -700,19 +680,7 @@ async fn a_cancel_during_the_last_work_skips_matching() {
     lib.write("a/RJ123456/01.mp3", b"one");
     let storage = LocalStorage::new(lib.path("a"));
     let observer = CancelAfterFirstProbe::default();
-    let result = scan_root(
-        &lib.db,
-        &Root {
-            id: "a",
-            storage: &storage,
-            probe_after_scan: true,
-            skip_unchanged: false,
-        },
-        &["a".to_owned()],
-        &observer,
-        NOW,
-    )
-    .await;
+    let result = lib.scan_with("a", &storage, &["a"], &observer, NOW).await;
     assert!(matches!(result, Err(ScanError::Cancelled)));
     let state: String = testing::value(&lib.db, "SELECT state FROM import_pending").await;
     assert_eq!(state, "pending");
@@ -930,20 +898,10 @@ async fn a_name_listed_twice_is_kept_once_and_the_scan_goes_on() {
     lib.write("a/RJ01000001/01.mp3", b"one");
     lib.write("a/RJ01000002/01.mp3", b"two");
     let storage = Repeating(LocalStorage::new(lib.path("a")));
-    let s = scan_root(
-        &lib.db,
-        &Root {
-            id: "a",
-            storage: &storage,
-            probe_after_scan: true,
-            skip_unchanged: false,
-        },
-        &["a".to_owned()],
-        &NoObserver,
-        NOW,
-    )
-    .await
-    .unwrap();
+    let s = lib
+        .scan_with("a", &storage, &["a"], &NoObserver, NOW)
+        .await
+        .unwrap();
     assert_eq!(
         (s.works_found, s.tracks_new, s.works_failed),
         (2, 2, 0),
@@ -1001,20 +959,10 @@ async fn a_directory_listed_twice_is_one_location_and_the_scan_goes_on() {
     lib.write("a/RJ01000001/01.mp3", b"one");
     lib.write("a/series/RJ01000002/01.mp3", b"two");
     let storage = RepeatingDirs(LocalStorage::new(lib.path("a")));
-    let s = scan_root(
-        &lib.db,
-        &Root {
-            id: "a",
-            storage: &storage,
-            probe_after_scan: true,
-            skip_unchanged: false,
-        },
-        &["a".to_owned()],
-        &NoObserver,
-        NOW,
-    )
-    .await
-    .unwrap();
+    let s = lib
+        .scan_with("a", &storage, &["a"], &NoObserver, NOW)
+        .await
+        .unwrap();
     assert_eq!(
         (s.works_found, s.works_new, s.tracks_new, s.works_failed),
         (2, 2, 2, 0),
@@ -1099,20 +1047,10 @@ async fn scan_with_concurrency(concurrency: usize) -> (usize, Vec<(String, i64)>
         peak: Default::default(),
         listed: Default::default(),
     };
-    let s = scan_root(
-        &lib.db,
-        &Root {
-            id: "a",
-            storage: &storage,
-            probe_after_scan: true,
-            skip_unchanged: false,
-        },
-        &["a".to_owned()],
-        &NoObserver,
-        NOW,
-    )
-    .await
-    .unwrap();
+    let s = lib
+        .scan_with("a", &storage, &["a"], &NoObserver, NOW)
+        .await
+        .unwrap();
     assert_eq!((s.works_new, s.tracks_new), (8, 32), "{s:?}");
     let ids: Vec<(String, i64)> = testing::rows(
         &lib.db,

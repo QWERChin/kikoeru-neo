@@ -37,11 +37,48 @@ struct PropStat {
     etag: Option<String>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum Tag {
+    Multistatus,
+    Response,
+    Propstat,
+    Resourcetype,
+    Collection,
+    Href,
+    Status,
+    GetContentLength,
+    GetLastModified,
+    GetEtag,
+    Other,
+}
+
+impl Tag {
+    fn from_local_name(name: &[u8]) -> Self {
+        match name {
+            b"multistatus" => Self::Multistatus,
+            b"response" => Self::Response,
+            b"propstat" => Self::Propstat,
+            b"resourcetype" => Self::Resourcetype,
+            b"collection" => Self::Collection,
+            b"href" => Self::Href,
+            b"status" => Self::Status,
+            b"getcontentlength" => Self::GetContentLength,
+            b"getlastmodified" => Self::GetLastModified,
+            b"getetag" => Self::GetEtag,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// Maximum element nesting depth for WebDAV 207 Multi-Status responses.
+const MAX_XML_DEPTH: usize = 64;
+
 pub(crate) fn parse(body: &[u8]) -> Result<Vec<Member>, String> {
     let mut reader = Reader::from_reader(body);
     reader.config_mut().expand_empty_elements = true;
     let mut buf = Vec::new();
-    let mut stack: Vec<Vec<u8>> = Vec::new();
+    let mut stack: Vec<Tag> = Vec::with_capacity(16);
     let mut members = Vec::new();
     let mut member: Option<Member> = None;
     let mut propstat: Option<PropStat> = None;
@@ -54,19 +91,22 @@ pub(crate) fn parse(body: &[u8]) -> Result<Vec<Member>, String> {
             .map_err(|e| format!("not XML: {e}"))?;
         match event {
             Event::Start(e) => {
-                let name = e.local_name().as_ref().as_bytes().to_vec();
-                match name.as_slice() {
-                    b"multistatus" => saw_multistatus = true,
-                    b"response" => member = Some(Member::default()),
-                    b"propstat" => propstat = Some(PropStat::default()),
-                    b"collection" if parent_is(&stack, b"resourcetype") => {
+                if stack.len() >= MAX_XML_DEPTH {
+                    return Err("XML nesting is too deep".into());
+                }
+                let tag = Tag::from_local_name(e.local_name().as_ref().as_bytes());
+                match tag {
+                    Tag::Multistatus => saw_multistatus = true,
+                    Tag::Response => member = Some(Member::default()),
+                    Tag::Propstat => propstat = Some(PropStat::default()),
+                    Tag::Collection if parent_is(&stack, Tag::Resourcetype) => {
                         if let Some(ps) = propstat.as_mut() {
                             ps.collection = true;
                         }
                     }
                     _ => {}
                 }
-                stack.push(name);
+                stack.push(tag);
                 text.clear();
             }
             Event::Text(t) => text.push_str(&t.xml10_content()),
@@ -86,50 +126,50 @@ pub(crate) fn parse(body: &[u8]) -> Result<Vec<Member>, String> {
             }
             Event::CData(c) => text.push_str(&c.into_inner()),
             Event::End(_) => {
-                let Some(name) = stack.pop() else {
+                let Some(tag) = stack.pop() else {
                     return Err("unbalanced XML".into());
                 };
                 let value = text.trim();
-                if name == b"multistatus" && stack.is_empty() {
+                if tag == Tag::Multistatus && stack.is_empty() {
                     closed = true;
                 }
-                match name.as_slice() {
-                    b"href" if parent_is(&stack, b"response") => {
+                match tag {
+                    Tag::Href if parent_is(&stack, Tag::Response) => {
                         if let Some(m) = member.as_mut() {
                             m.href = value.to_owned();
                         }
                     }
-                    b"status" if parent_is(&stack, b"propstat") => {
+                    Tag::Status if parent_is(&stack, Tag::Propstat) => {
                         if let Some(ps) = propstat.as_mut() {
                             ps.status = status_code(value);
                         }
                     }
-                    b"status" if parent_is(&stack, b"response") => {
+                    Tag::Status if parent_is(&stack, Tag::Response) => {
                         if let Some(m) = member.as_mut() {
                             m.status = status_code(value);
                         }
                     }
-                    b"getcontentlength" => {
+                    Tag::GetContentLength => {
                         if let Some(ps) = propstat.as_mut() {
                             ps.size = value.parse().ok();
                         }
                     }
-                    b"getlastmodified" => {
+                    Tag::GetLastModified => {
                         if let Some(ps) = propstat.as_mut() {
                             ps.modified = httpdate::parse_http_date(value).ok();
                         }
                     }
-                    b"getetag" => {
+                    Tag::GetEtag => {
                         if let Some(ps) = propstat.as_mut() {
                             ps.etag = (!value.is_empty()).then(|| value.to_owned());
                         }
                     }
-                    b"propstat" => {
+                    Tag::Propstat => {
                         if let (Some(m), Some(ps)) = (member.as_mut(), propstat.take()) {
                             merge(m, ps);
                         }
                     }
-                    b"response" => {
+                    Tag::Response => {
                         if let Some(m) = member.take() {
                             if m.href.is_empty() {
                                 return Err("a response without href".into());
@@ -157,8 +197,8 @@ pub(crate) fn parse(body: &[u8]) -> Result<Vec<Member>, String> {
     Ok(members)
 }
 
-fn parent_is(stack: &[Vec<u8>], name: &[u8]) -> bool {
-    stack.last().is_some_and(|top| top == name)
+fn parent_is(stack: &[Tag], tag: Tag) -> bool {
+    stack.last().is_some_and(|&top| top == tag)
 }
 
 /// The code in a status line such as `HTTP/1.1 200 OK`.

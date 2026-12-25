@@ -5,16 +5,23 @@
 use std::{
     error::Error as _,
     sync::{PoisonError, RwLock},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
-use reqwest::{Client, ClientBuilder};
+use reqwest::{Client, ClientBuilder, RequestBuilder, Response, header, redirect};
+use serde_json::Value;
+use tokio::{sync::Mutex, time::Instant};
 use url::Url;
 
 use super::MetadataError;
 
 /// How long a proxy check waits for DLsite's answer.
 pub const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
+/// Upper bound for remote JSON/HTML metadata answers.
+pub(super) const MAX_METADATA_BYTES: usize = 4 * 1024 * 1024;
+/// Upper bound for remote cover downloads, matching folder covers.
+pub(super) const MAX_COVER_BYTES: usize = super::MAX_FOLDER_IMAGE_BYTES as usize;
+const MAX_INITIAL_CAPACITY: usize = 64 * 1024;
 
 /// A proxy address that passed the contract's rules, in its normalised form.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -96,26 +103,146 @@ pub(super) fn build(builder: ClientBuilder, proxy: &ProxyChoice) -> Result<Clien
         .map_err(|e| MetadataError::Unavailable(e.to_string()))
 }
 
-/// A source's client, replaced as a whole when the proxy changes. Each
-/// request takes the client that is current when it starts, so requests
-/// already sent finish the way they began.
-pub(super) struct SharedClient(RwLock<Client>);
+/// A source's client and request pacer, sharing retry/backoff/Retry-After logic.
+pub(super) struct PacedClient {
+    client: RwLock<Client>,
+    spacing: Duration,
+    last: Mutex<Option<Instant>>,
+    retries: u32,
+    backoff: Duration,
+    wait_budget: Option<Duration>,
+    label: &'static str,
+}
 
-impl SharedClient {
-    pub(super) fn new(client: Client) -> Self {
-        Self(RwLock::new(client))
+pub(super) enum StatusAction {
+    NotFound,
+    Fail,
+    FailMsg(String),
+    Retry,
+    RetryAfter,
+}
+
+impl PacedClient {
+    pub(super) fn new(
+        client: Client,
+        spacing: Duration,
+        retries: u32,
+        backoff: Duration,
+        wait_budget: Option<Duration>,
+        label: &'static str,
+    ) -> Self {
+        Self {
+            client: RwLock::new(client),
+            spacing,
+            last: Mutex::new(None),
+            retries,
+            backoff,
+            wait_budget,
+            label,
+        }
     }
 
     pub(super) fn get(&self) -> Client {
-        self.0
+        self.client
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
     }
 
     pub(super) fn replace(&self, client: Client) {
-        *self.0.write().unwrap_or_else(PoisonError::into_inner) = client;
+        *self.client.write().unwrap_or_else(PoisonError::into_inner) = client;
     }
+
+    pub(super) async fn pace(&self) {
+        let mut last = self.last.lock().await;
+        if let Some(at) = *last {
+            tokio::time::sleep_until(at + self.spacing).await;
+        }
+        *last = Some(Instant::now());
+    }
+
+    /// Paced GET with exponential backoff, bounded body reading, and optional
+    /// `Retry-After` budget.
+    pub(super) async fn get_bytes(
+        &self,
+        url: Url,
+        max_bytes: usize,
+        prepare: impl Fn(RequestBuilder) -> RequestBuilder,
+        classify: impl Fn(&Url, &Response) -> StatusAction,
+    ) -> Result<Vec<u8>, MetadataError> {
+        let mut delay = self.backoff;
+        let mut budget = self.wait_budget;
+        let mut attempt = 0;
+        loop {
+            self.pace().await;
+            let (wait, error) = match prepare(self.get().get(url.clone())).send().await {
+                Ok(response) if response.status().is_success() => {
+                    match read_limited(response, max_bytes).await {
+                        Ok(body) => return Ok(body),
+                        Err(ReadError::TooLarge) => {
+                            return Err(MetadataError::Unavailable(format!(
+                                "{url}: response exceeds {max_bytes} bytes"
+                            )));
+                        }
+                        Err(ReadError::Transport(e)) => (None, format!("{url}: {e}")),
+                    }
+                }
+                Ok(response) => {
+                    let http_err = || format!("{url}: HTTP {}", response.status());
+                    match classify(&url, &response) {
+                        StatusAction::NotFound => return Err(MetadataError::NotFound),
+                        StatusAction::Fail => return Err(MetadataError::Unavailable(http_err())),
+                        StatusAction::FailMsg(m) => return Err(MetadataError::Unavailable(m)),
+                        StatusAction::Retry => (None, http_err()),
+                        StatusAction::RetryAfter => (retry_after(response.headers()), http_err()),
+                    }
+                }
+                Err(e) => (None, format!("{url}: {e}")),
+            };
+            if attempt >= self.retries {
+                return Err(MetadataError::Unavailable(error));
+            }
+            attempt += 1;
+            let pause = wait.unwrap_or(delay);
+            if let Some(remaining) = &mut budget {
+                if pause > *remaining {
+                    return Err(MetadataError::Unavailable(format!(
+                        "{error}, and asked to wait {pause:?}"
+                    )));
+                }
+                *remaining -= pause;
+            }
+            tracing::debug!(%error, attempt, "retrying {} request", self.label);
+            tokio::time::sleep(pause).await;
+            delay *= 2;
+        }
+    }
+}
+
+enum ReadError {
+    TooLarge,
+    Transport(reqwest::Error),
+}
+
+async fn read_limited(mut response: Response, max_bytes: usize) -> Result<Vec<u8>, ReadError> {
+    if response
+        .content_length()
+        .is_some_and(|len| len > max_bytes as u64)
+    {
+        return Err(ReadError::TooLarge);
+    }
+    let initial = response
+        .content_length()
+        .and_then(|len| usize::try_from(len).ok())
+        .map_or(0, |len| len.min(MAX_INITIAL_CAPACITY));
+    let mut body = Vec::with_capacity(initial);
+    while let Some(chunk) = response.chunk().await.map_err(ReadError::Transport)? {
+        if chunk.len() > max_bytes.saturating_sub(body.len()) {
+            return Err(ReadError::TooLarge);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 /// A source answered a proxy check.
@@ -137,6 +264,57 @@ pub(super) fn describe(error: &reqwest::Error) -> String {
         source = cause.source();
     }
     text
+}
+
+pub(super) fn client_builder(timeout: Duration, redirects: redirect::Policy) -> ClientBuilder {
+    Client::builder()
+        .timeout(timeout)
+        .redirect(redirects)
+        .user_agent(concat!("kikoeru-neo/", env!("CARGO_PKG_VERSION")))
+}
+
+/// Follows up to 5 redirects while `allow` accepts the destination URL.
+pub(super) fn limited_redirects(
+    allow: impl Fn(&Url) -> bool + Send + Sync + 'static,
+) -> redirect::Policy {
+    redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() >= 5 {
+            attempt.error("too many redirects")
+        } else if allow(attempt.url()) {
+            attempt.follow()
+        } else {
+            attempt.stop()
+        }
+    })
+}
+
+/// `Retry-After` as seconds or an HTTP date.
+fn retry_after(headers: &header::HeaderMap) -> Option<Duration> {
+    let value = headers.get(header::RETRY_AFTER)?.to_str().ok()?.trim();
+    if let Ok(secs) = value.parse::<u64>() {
+        return Some(Duration::from_secs(secs));
+    }
+    httpdate::parse_http_date(value)
+        .ok()
+        .map(|at| at.duration_since(SystemTime::now()).unwrap_or_default())
+}
+
+pub(super) fn non_empty_array(value: &Value, key: &str) -> Option<Value> {
+    value
+        .get(key)
+        .filter(|v| v.as_array().is_some_and(|a| !a.is_empty()))
+        .cloned()
+}
+
+pub(super) fn parse_names(array: Option<&Value>) -> Vec<String> {
+    array
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.get("name")?.as_str())
+        .map(|n| n.trim().to_owned())
+        .filter(|n| !n.is_empty())
+        .collect()
 }
 
 #[cfg(test)]

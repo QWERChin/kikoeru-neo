@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
+import { mockRequests, openSettingsLink as openSettings } from './helpers';
 
 async function signIn(page: Page) {
 	await page.goto('/login');
@@ -13,18 +14,7 @@ async function fillSignIn(page: Page) {
 	await expect(page.getByRole('heading', { name: '资料库', level: 1 })).toBeVisible();
 }
 
-async function openSettings(page: Page) {
-	await page.locator('a[href="/settings"]:visible').first().click();
-	await expect(page.getByRole('heading', { name: '设置', level: 1 })).toBeVisible();
-}
-
-const requests = (page: Page) =>
-	page.evaluate(
-		() =>
-			(globalThis as { __kikoeruMockRequests?: Record<string, number> }).__kikoeruMockRequests?.[
-				'POST /auth/logout-all'
-			] ?? 0
-	);
+const requests = (page: Page) => mockRequests(page, 'POST /auth/logout-all');
 
 test('logging out everywhere asks first, then signs this device out too', async ({ page }) => {
 	await signIn(page);

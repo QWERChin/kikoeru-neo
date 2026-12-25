@@ -1,0 +1,45 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT c.id AS \"id!\", c.name, wc.work_count AS \"work_count!: i64\"\n           FROM (\n               SELECT circle_id, COUNT(*) AS work_count\n               FROM works\n               WHERE missing_at IS NULL AND circle_id IS NOT NULL\n               GROUP BY circle_id\n           ) wc\n           JOIN circles c ON c.id = wc.circle_id\n           ORDER BY c.name, c.id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "circles",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "circles",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "work_count!: i64",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      false,
+      null
+    ]
+  },
+  "hash": "2accbf0958ae8dbef6a13bf257b3fb174cf4f99aa0af887796da146faca0585c"
+}

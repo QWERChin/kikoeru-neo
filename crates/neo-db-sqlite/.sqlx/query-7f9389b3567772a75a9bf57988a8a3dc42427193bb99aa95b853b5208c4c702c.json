@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO roots (id, display_name) VALUES ($1, $2)\n         ON CONFLICT (id) DO UPDATE SET\n             display_name = excluded.display_name,\n             status = 'unknown',\n             source_version = roots.source_version + 1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "7f9389b3567772a75a9bf57988a8a3dc42427193bb99aa95b853b5208c4c702c"
+}

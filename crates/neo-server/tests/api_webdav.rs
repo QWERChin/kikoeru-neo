@@ -42,32 +42,10 @@ fn webdav(server: &fake::Server, password: &str) -> Value {
     })
 }
 
-async fn finished(app: &App, token: &str, id: i64) -> Value {
-    for _ in 0..400 {
-        let (status, body) = app
-            .send(Req::get(&format!("/api/tasks/{id}")).token(token))
-            .await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        if !matches!(body["state"].as_str(), Some("queued" | "running")) {
-            return body;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    panic!("task {id} did not finish");
-}
-
 async fn scan(app: &App, token: &str) -> Value {
-    let (status, body) = app
-        .send(
-            Req::post("/api/admin/scan")
-                .token(token)
-                .json(json!({"root": "nas"})),
-        )
-        .await;
+    let (status, body) = app.start_scan(token, "nas").await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
-    let task = finished(app, token, body["task_ids"][0].as_i64().unwrap()).await;
-    assert_eq!(task["state"], "done", "{task}");
-    task
+    app.wait_done(token, &body["task_ids"][0]).await
 }
 
 #[tokio::test]

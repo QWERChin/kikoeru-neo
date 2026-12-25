@@ -95,16 +95,50 @@ fn version() {
     );
 }
 
+fn api_error(code: ErrorCode, message: &str) -> ErrorResponse {
+    ErrorResponse {
+        error: ApiError {
+            code,
+            message: message.into(),
+        },
+    }
+}
+
+fn sample_work_one(track_id: i64, my_rating: u8) -> WorkSummary {
+    WorkSummary {
+        id: id(12),
+        code: "RJ01234567".into(),
+        title: "示例作品一".into(),
+        circle: Some(CircleRef {
+            id: id(3),
+            name: "示例社团".into(),
+        }),
+        release_date: Some("2024-05-01".into()),
+        nsfw: false,
+        rate_average: Some(4.62),
+        rate_count: Some(318),
+        has_cover: true,
+        cover_version: integer(1),
+        missing: false,
+        favorite: true,
+        progress: Some(Progress {
+            track_id: Some(id(track_id)),
+            position_ms: integer(812000),
+            track_duration_ms: Some(integer(1995000)),
+            finished: true,
+            replaying: true,
+            resumable: true,
+            group_path: Some("mp3/SE有".into()),
+        }),
+        my_rating: Some(my_rating),
+    }
+}
+
 #[test]
 fn error_unauthorized() {
     sample(
         "error-unauthorized.json",
-        ErrorResponse {
-            error: ApiError {
-                code: ErrorCode::Unauthorized,
-                message: "登录已失效，请重新登录".into(),
-            },
-        },
+        api_error(ErrorCode::Unauthorized, "登录已失效，请重新登录"),
     );
 }
 
@@ -112,14 +146,10 @@ fn error_unauthorized() {
 fn error_setup_required() {
     sample(
         "error-setup-required.json",
-        ErrorResponse {
-            error: ApiError {
-                code: ErrorCode::SetupRequired,
-                message:
-                    "还没有管理员账号，请在服务器上运行 kikoeru-neo user create --admin <名字>"
-                        .into(),
-            },
-        },
+        api_error(
+            ErrorCode::SetupRequired,
+            "还没有管理员账号，请在服务器上运行 kikoeru-neo user create --admin <名字>",
+        ),
     );
 }
 
@@ -129,33 +159,7 @@ fn works_page() {
         "works-page.json",
         Page {
             items: vec![
-                WorkSummary {
-                    id: id(12),
-                    code: "RJ01234567".into(),
-                    title: "示例作品一".into(),
-                    circle: Some(CircleRef {
-                        id: id(3),
-                        name: "示例社团".into(),
-                    }),
-                    release_date: Some("2024-05-01".into()),
-                    nsfw: false,
-                    rate_average: Some(4.62),
-                    rate_count: Some(318),
-                    has_cover: true,
-                    cover_version: integer(1),
-                    missing: false,
-                    favorite: true,
-                    progress: Some(Progress {
-                        track_id: Some(id(345)),
-                        position_ms: integer(812000),
-                        track_duration_ms: Some(integer(1995000)),
-                        finished: true,
-                        replaying: true,
-                        resumable: true,
-                        group_path: Some("mp3/SE有".into()),
-                    }),
-                    my_rating: Some(5),
-                },
+                sample_work_one(345, 5),
                 WorkSummary {
                     id: id(13),
                     code: "RJ00123456".into(),
@@ -380,33 +384,7 @@ fn work_detail() {
         "m2",
         "work-detail.json",
         WorkDetail {
-            summary: WorkSummary {
-                id: id(12),
-                code: "RJ01234567".into(),
-                title: "示例作品一".into(),
-                circle: Some(CircleRef {
-                    id: id(3),
-                    name: "示例社团".into(),
-                }),
-                release_date: Some("2024-05-01".into()),
-                nsfw: false,
-                rate_average: Some(4.62),
-                rate_count: Some(318),
-                has_cover: true,
-                cover_version: integer(1),
-                missing: false,
-                favorite: true,
-                progress: Some(Progress {
-                    track_id: Some(id(102)),
-                    position_ms: integer(812000),
-                    track_duration_ms: Some(integer(1995000)),
-                    finished: true,
-                    replaying: true,
-                    resumable: true,
-                    group_path: Some("mp3/SE有".into()),
-                }),
-                my_rating: Some(4),
-            },
+            summary: sample_work_one(102, 4),
             vas: vec![
                 VaRef {
                     id: "va-sample-1".into(),
@@ -582,12 +560,7 @@ fn error_media_not_ready() {
     sample_in(
         "m2",
         "error-media-not-ready.json",
-        ErrorResponse {
-            error: ApiError {
-                code: ErrorCode::MediaNotReady,
-                message: "这个文件还在转码，请稍后再试".into(),
-            },
-        },
+        api_error(ErrorCode::MediaNotReady, "这个文件还在转码，请稍后再试"),
     );
 }
 
@@ -596,18 +569,7 @@ fn m3_work(n: i64, code: &str, title: &str, missing: bool, playing: bool) -> Wor
         id: id(n),
         code: code.into(),
         title: title.into(),
-        circle: Some(CircleRef {
-            id: id(3),
-            name: "示例社团".into(),
-        }),
-        release_date: Some("2024-05-01".into()),
-        nsfw: false,
-        rate_average: Some(4.62),
-        rate_count: Some(318),
-        has_cover: true,
-        cover_version: integer(1),
         missing,
-        favorite: true,
         progress: playing.then(|| Progress {
             track_id: Some(id(345)),
             position_ms: integer(812000),
@@ -618,6 +580,7 @@ fn m3_work(n: i64, code: &str, title: &str, missing: bool, playing: bool) -> Wor
             group_path: Some("mp3/SE有".into()),
         }),
         my_rating: None,
+        ..sample_work_one(345, 5)
     }
 }
 

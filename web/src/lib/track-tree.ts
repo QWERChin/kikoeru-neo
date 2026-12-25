@@ -18,10 +18,21 @@ export interface TreeFolder {
 	playableCount: number;
 	/** Sum of the playable durations below, or null when any is unknown. */
 	durationMs: number | null;
+	/** True when at least one non-missing file exists in this folder or below. */
+	hasDownloads: boolean;
 }
 
 function newFolder(name: string, path: string): TreeFolder {
-	return { type: 'folder', name, path, folders: [], files: [], playableCount: 0, durationMs: 0 };
+	return {
+		type: 'folder',
+		name,
+		path,
+		folders: [],
+		files: [],
+		playableCount: 0,
+		durationMs: 0,
+		hasDownloads: false
+	};
 }
 
 /**
@@ -32,20 +43,67 @@ function newFolder(name: string, path: string): TreeFolder {
 export function buildTrackTree(tracks: readonly TrackItem[]): TreeFolder {
 	const root = newFolder('', '');
 	const byPath = new Map<string, TreeFolder>([['', root]]);
+	let lastDirPath = '';
+	let lastDir = root;
 
-	for (const track of tracks) {
-		const parts = track.path.split('/').filter((p) => p !== '');
-		const fileName = parts.pop() ?? track.path;
-		let folder = root;
-		for (const part of parts) {
-			const path = folder.path === '' ? part : `${folder.path}/${part}`;
-			let child = byPath.get(path);
-			if (!child) {
-				child = newFolder(part, path);
-				byPath.set(path, child);
-				folder.folders.push(child);
+	for (let i = 0; i < tracks.length; i++) {
+		const track = tracks[i]!;
+		const raw = track.path;
+		const lastSlash = raw.lastIndexOf('/');
+		let folder: TreeFolder;
+		let fileName: string;
+		if (lastSlash === -1) {
+			folder = root;
+			fileName = raw;
+		} else if (
+			lastSlash > 0 &&
+			lastSlash < raw.length - 1 &&
+			raw.charCodeAt(0) !== 47 &&
+			!raw.includes('//')
+		) {
+			const dirPath = raw.slice(0, lastSlash);
+			fileName = raw.slice(lastSlash + 1);
+			if (dirPath === lastDirPath) {
+				folder = lastDir;
+			} else {
+				const cached = byPath.get(dirPath);
+				if (cached) {
+					folder = cached;
+				} else {
+					folder = root;
+					let start = 0;
+					while (start < dirPath.length) {
+						let slash = dirPath.indexOf('/', start);
+						if (slash === -1) slash = dirPath.length;
+						const part = dirPath.slice(start, slash);
+						const path = dirPath.slice(0, slash);
+						let child = byPath.get(path);
+						if (!child) {
+							child = newFolder(part, path);
+							byPath.set(path, child);
+							folder.folders.push(child);
+						}
+						folder = child;
+						start = slash + 1;
+					}
+				}
+				lastDirPath = dirPath;
+				lastDir = folder;
 			}
-			folder = child;
+		} else {
+			const parts = raw.split('/').filter((p) => p !== '');
+			fileName = parts.pop() ?? raw;
+			folder = root;
+			for (const part of parts) {
+				const path = folder.path === '' ? part : `${folder.path}/${part}`;
+				let child = byPath.get(path);
+				if (!child) {
+					child = newFolder(part, path);
+					byPath.set(path, child);
+					folder.folders.push(child);
+				}
+				folder = child;
+			}
 		}
 		folder.files.push({ type: 'file', name: fileName, track });
 	}
@@ -57,12 +115,17 @@ export function buildTrackTree(tracks: readonly TrackItem[]): TreeFolder {
 function summarize(folder: TreeFolder): void {
 	let count = 0;
 	let duration: number | null = 0;
-	for (const child of folder.folders) {
+	let downloads = false;
+	for (let i = 0; i < folder.folders.length; i++) {
+		const child = folder.folders[i]!;
 		summarize(child);
 		count += child.playableCount;
 		duration = duration === null || child.durationMs === null ? null : duration + child.durationMs;
+		if (child.hasDownloads) downloads = true;
 	}
-	for (const { track } of folder.files) {
+	for (let i = 0; i < folder.files.length; i++) {
+		const track = folder.files[i]!.track;
+		if (!track.missing) downloads = true;
 		if (!isPlayable(track)) continue;
 		count += 1;
 		duration =
@@ -70,6 +133,7 @@ function summarize(folder: TreeFolder): void {
 	}
 	folder.playableCount = count;
 	folder.durationMs = duration;
+	folder.hasDownloads = downloads;
 }
 
 /** Paths of a folder and every folder above it, for expanding it on load. */

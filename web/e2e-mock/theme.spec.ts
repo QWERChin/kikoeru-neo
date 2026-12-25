@@ -1,30 +1,10 @@
-import { mkdirSync } from 'node:fs';
-import { join } from 'node:path';
-import { expect, test, type Page, type TestInfo } from '@playwright/test';
+import { expect, test, type Page } from '@playwright/test';
+import { openSettingsLink as openSettings, shotter, signIn } from './helpers';
 
 // The theme choice in 设置 > 外观. It lives in this browser's storage, so
 // every test starts from 跟随系统.
 
-async function signIn(page: Page) {
-	await page.goto('/login');
-	await page.getByRole('textbox', { name: '用户名' }).fill('admin');
-	await page.getByLabel('密码').fill('any password');
-	await page.getByRole('button', { name: '登录' }).click();
-	await expect(page.getByRole('heading', { name: '资料库', level: 1 })).toBeVisible();
-}
-
-async function openSettings(page: Page) {
-	await page.locator('a[href="/settings"]:visible').first().click();
-	await expect(page.getByRole('heading', { name: '设置', level: 1 })).toBeVisible();
-}
-
-async function shot(page: Page, testInfo: TestInfo, name: string) {
-	const dir = process.env.KIKOERU_MOCK_SCREENSHOTS;
-	if (!dir) return;
-	mkdirSync(dir, { recursive: true });
-	await page.getByRole('region', { name: '外观' }).scrollIntoViewIfNeeded();
-	await page.screenshot({ path: join(dir, `theme-${name}-${testInfo.project.name}.png`) });
-}
+const shot = shotter('theme', { scrollIntoView: (page) => page.getByRole('region', { name: '外观' }) });
 
 const rootTheme = (page: Page) => page.evaluate(() => document.documentElement.dataset.theme ?? null);
 const background = (page: Page) => page.evaluate(() => getComputedStyle(document.body).backgroundColor);

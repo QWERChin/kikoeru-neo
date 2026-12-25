@@ -2,76 +2,21 @@
 
 mod common;
 
-use std::{path::Path, process::Command, time::Duration};
+use std::time::Duration;
 
 use axum::http::StatusCode;
-use common::{App, Req, app, assert_error, assert_same_shape, sample_in};
+use common::{
+    App, Req, app, assert_error, assert_same_shape, ffmpeg_audio, sample_in, seed_audio_library,
+};
 use serde_json::{Value, json};
 
 /// A 1 kHz sine with a peak of -20 dBFS measures -23 LUFS.
 const TONE: &str = "sine=frequency=1000:sample_rate=48000:duration=3,volume=-1.94dB";
 
-fn generate(path: &Path, graph: &str) {
-    let status = Command::new("ffmpeg")
-        .args(["-nostdin", "-loglevel", "error", "-f", "lavfi", "-i"])
-        .arg(graph)
-        .args(["-ac", "1", "-y"])
-        .arg(path)
-        .status()
-        .expect("ffmpeg must be on PATH for these tests");
-    assert!(status.success());
-}
-
-fn size_and_mtime(path: &Path) -> (u64, u128) {
-    let meta = std::fs::metadata(path).unwrap();
-    let mtime = meta
-        .modified()
-        .unwrap()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis();
-    (meta.len(), mtime)
-}
-
 /// A work in the local root `lib` with the tone, a text file and a track
 /// marked missing. Returns alice's token.
 async fn library() -> (App, String) {
-    let app = app().await;
-    app.user("admin", true).await;
-    app.user("alice", false).await;
-    let dir = app.library().join("RJ001");
-    std::fs::create_dir_all(&dir).unwrap();
-    generate(&dir.join("01.wav"), TONE);
-    std::fs::write(dir.join("readme.txt"), b"hello").unwrap();
-    let (size, mtime) = size_and_mtime(&dir.join("01.wav"));
-    app.exec(&format!(
-        "INSERT INTO roots (id, display_name) VALUES ('lib', 'Lib');
-         INSERT INTO works (id, code, title, metadata_src, created_at, updated_at)
-           VALUES (1, 'RJ000001', 'Work one', 'scan', 0, 0);
-         INSERT INTO work_locations (id, work_id, root_id, rel_path, display_path)
-           VALUES (1, 1, 'lib', CAST('RJ001' AS BLOB), 'RJ001');
-         INSERT INTO tracks (id, work_id, location_id, rel_path, display_path, sort_key, kind, size, mtime, missing_at) VALUES
-           (1, 1, 1, CAST('01.wav' AS BLOB), '01.wav', 'a', 'audio', {size}, {mtime}, NULL),
-           (2, 1, 1, CAST('readme.txt' AS BLOB), 'readme.txt', 'b', 'text', 5, 1000, NULL),
-           (3, 1, 1, CAST('gone.wav' AS BLOB), 'gone.wav', 'c', 'audio', 1, 1000, 1);"
-    ))
-    .await;
-    let token = app.login("alice").await;
-    (app, token)
-}
-
-async fn wait_done(app: &App, token: &str, task: &Value) -> Value {
-    let uri = format!("/api/tasks/{task}");
-    for _ in 0..300 {
-        let (status, body) = app.send(Req::get(&uri).token(token)).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        match body["state"].as_str().unwrap() {
-            "done" => return body,
-            "queued" | "running" => tokio::time::sleep(Duration::from_millis(50)).await,
-            other => panic!("task ended {other}: {body}"),
-        }
-    }
-    panic!("task {task} did not finish");
+    seed_audio_library(app().await, TONE, &["-ac", "1"]).await
 }
 
 /// Requests the loudness until it is measured, following the 202.
@@ -84,7 +29,7 @@ async fn measured(app: &App, token: &str) -> Value {
             &sample_in("loudness", "loudness-processing.json"),
             "processing",
         );
-        let done = wait_done(app, token, &body["task_id"]).await;
+        let done = app.wait_done(token, &body["task_id"]).await;
         assert_eq!(done["kind"], "analysis");
         assert_eq!(done["result"], Value::Null);
     } else {
@@ -149,7 +94,7 @@ async fn the_waveform_is_a_thousand_bytes_with_an_etag() {
         .send(Req::get("/api/tracks/1/waveform").token(&token))
         .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
-    wait_done(&app, &token, &body["task_id"]).await;
+    app.wait_done(&token, &body["task_id"]).await;
 
     let (status, headers, bytes) = app
         .send_raw(Req::get("/api/tracks/1/waveform").token(&token))
@@ -203,7 +148,7 @@ async fn prepare_queues_an_analysis_without_waiting_for_it() {
                 .unwrap();
         if rows == 1 {
             let kind: String =
-                sqlx::query_scalar("SELECT kind FROM tasks WHERE dedupe_key = 'analysis:1'")
+                sqlx::query_scalar("SELECT kind FROM tasks WHERE dedupe_key = 'analysis:1:0'")
                     .fetch_one(&app.db.sqlite().unwrap().read)
                     .await
                     .unwrap();
@@ -221,9 +166,10 @@ async fn a_changed_file_is_measured_again() {
     let first = measured(&app, &token).await;
     let path = app.library().join("RJ001/01.wav");
     // Louder by 10 dB and a different length, so size and mtime both move.
-    generate(
+    ffmpeg_audio(
         &path,
         "sine=frequency=1000:sample_rate=48000:duration=4,volume=8.06dB",
+        &["-ac", "1"],
     );
     let (status, body) = app
         .send(Req::get("/api/tracks/1/loudness").token(&token))
@@ -278,14 +224,9 @@ async fn a_queued_analysis_is_rebuilt_after_a_restart() {
          VALUES (60, 'analysis', 'analysis:1', 'queued', '{\"track_id\": 1}', 0, 0)",
     )
     .await;
-    let state = app.state.clone();
-    app.state
-        .scheduler()
-        .recover(|row| neo_server::http::rebuild_task(&state, row))
-        .await
-        .unwrap();
+    app.recover_tasks().await;
     let admin = app.login("admin").await;
-    wait_done(&app, &admin, &json!(60)).await;
+    app.wait_done(&admin, 60).await;
     let lufs: Option<f64> =
         sqlx::query_scalar("SELECT integrated_lufs FROM track_analysis WHERE track_id = 1")
             .fetch_one(&app.db.sqlite().unwrap().read)

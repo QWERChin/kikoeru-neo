@@ -1,8 +1,9 @@
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test } from '@playwright/test';
 import type { Page as ApiPage, ScanResponse, WorkDetail, WorkSummary } from '../src/lib/api/types';
 import { getJson, login, waitForTask } from './api';
 import { ADMIN, METADATA_BASE_URL } from './env';
 import { WEBDAV_PASSWORD, WEBDAV_USER, webdav } from './fake-webdav';
+import { signIn as signInAs } from './helpers';
 import { WORK_TRACK, addUiRootFolder, addWebDavWork } from './metadata-library';
 
 // A library added in the settings page against the real server: the roots
@@ -17,11 +18,7 @@ test('a library added in settings is scanned, deleted and its work listed as mis
 	const id = `ui-${project}`;
 	const name = `${project} 界面添加`;
 
-	await page.goto('/login');
-	await page.getByRole('textbox', { name: '用户名' }).fill(ADMIN.name);
-	await page.getByLabel('密码').fill(ADMIN.password);
-	await page.getByRole('button', { name: '登录' }).click();
-	await expect(page.getByRole('heading', { name: '资料库', level: 1 })).toBeVisible();
+	await signInAs(page, ADMIN);
 	await page.goto('/settings');
 	const rows = page.getByRole('list', { name: '媒体库状态' }).getByRole('listitem');
 	await expect(rows.first()).toContainText('由配置文件管理');
@@ -61,14 +58,6 @@ test('a library added in settings is scanned, deleted and its work listed as mis
 	expect(((await roots.json()) as { id: string }[]).map((r) => r.id)).not.toContain(id);
 });
 
-async function signIn(page: Page) {
-	await page.goto('/login');
-	await page.getByRole('textbox', { name: '用户名' }).fill(ADMIN.name);
-	await page.getByLabel('密码').fill(ADMIN.password);
-	await page.getByRole('button', { name: '登录' }).click();
-	await expect(page.getByRole('heading', { name: '资料库', level: 1 })).toBeVisible();
-}
-
 test('a WebDAV share added in settings is checked, scanned, streamed and deleted', async ({ page, request }, testInfo) => {
 	const project = testInfo.project.name;
 	const { basePath, code } = addWebDavWork(project);
@@ -76,7 +65,7 @@ test('a WebDAV share added in settings is checked, scanned, streamed and deleted
 	const name = `${project} 网络共享`;
 	const headers = await login(request, ADMIN);
 
-	await signIn(page);
+	await signInAs(page, ADMIN);
 	await page.goto('/settings');
 	const rows = page.getByRole('list', { name: '媒体库状态' }).getByRole('listitem');
 	await page.getByRole('button', { name: '添加媒体库' }).click();

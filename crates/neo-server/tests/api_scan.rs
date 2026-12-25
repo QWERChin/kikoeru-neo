@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use axum::http::StatusCode;
 use common::*;
-use serde_json::{Value, json};
+use serde_json::json;
 
 async fn setup() -> (App, String) {
     let app = app().await;
@@ -19,21 +19,6 @@ async fn setup() -> (App, String) {
     (app, token)
 }
 
-/// Polls the task until it leaves `queued` and `running`.
-async fn finished(app: &App, token: &str, id: i64) -> Value {
-    for _ in 0..200 {
-        let (status, body) = app
-            .send(Req::get(&format!("/api/tasks/{id}")).token(token))
-            .await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        if !matches!(body["state"].as_str(), Some("queued" | "running")) {
-            return body;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    panic!("task {id} did not finish");
-}
-
 #[tokio::test]
 async fn scans_a_local_root_as_a_task() {
     let (app, token) = setup().await;
@@ -41,18 +26,10 @@ async fn scans_a_local_root_as_a_task() {
     std::fs::create_dir_all(lib.join("RJ123456/mp3")).unwrap();
     std::fs::write(lib.join("RJ123456/mp3/01.mp3"), b"audio").unwrap();
 
-    let (status, body) = app
-        .send(
-            Req::post("/api/admin/scan")
-                .token(&token)
-                .json(json!({"root": "lib"})),
-        )
-        .await;
+    let (status, body) = app.start_scan(&token, "lib").await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     assert_same_shape(&body, &sample_in("m2", "scan-response.json"), "scan");
-    let id = body["task_ids"][0].as_i64().unwrap();
-    let task = finished(&app, &token, id).await;
-    assert_eq!(task["state"], "done", "{task}");
+    let task = app.wait_done(&token, &body["task_ids"][0]).await;
     assert_eq!(task["kind"], "scan");
     let works: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM works")
         .fetch_one(&app.db.sqlite().unwrap().read)
@@ -95,8 +72,7 @@ async fn scans_a_local_root_as_a_task() {
         .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     assert_eq!(body["task_ids"].as_array().unwrap().len(), 1);
-    let task = finished(&app, &token, body["task_ids"][0].as_i64().unwrap()).await;
-    assert_eq!(task["state"], "done", "{task}");
+    app.wait_done(&token, &body["task_ids"][0]).await;
 }
 
 #[tokio::test]
@@ -121,15 +97,8 @@ async fn a_scan_without_a_metadata_source_takes_the_cover_from_the_folder() {
         .unwrap();
     std::fs::write(work.join("插图/封面.png"), png).unwrap();
 
-    let (_, body) = app
-        .send(
-            Req::post("/api/admin/scan")
-                .token(&token)
-                .json(json!({"root": "lib"})),
-        )
-        .await;
-    let task = finished(&app, &token, body["task_ids"][0].as_i64().unwrap()).await;
-    assert_eq!(task["state"], "done", "{task}");
+    let (_, body) = app.start_scan(&token, "lib").await;
+    app.wait_done(&token, &body["task_ids"][0]).await;
 
     let (_, works) = app.send(Req::get("/api/works").token(&token)).await;
     let id = works["items"][0]["id"].as_i64().unwrap();
@@ -151,14 +120,8 @@ async fn an_unmounted_root_fails_the_task_and_changes_nothing() {
     let (app, token) = setup().await;
     // The library directory exists but is empty, as an unmounted disk
     // leaves it.
-    let (_, body) = app
-        .send(
-            Req::post("/api/admin/scan")
-                .token(&token)
-                .json(json!({"root": "lib"})),
-        )
-        .await;
-    let task = finished(&app, &token, body["task_ids"][0].as_i64().unwrap()).await;
+    let (_, body) = app.start_scan(&token, "lib").await;
+    let task = app.wait_task(&token, &body["task_ids"][0]).await;
     assert_eq!(task["state"], "failed", "{task}");
     assert!(task["message"].as_str().unwrap().contains("lib"), "{task}");
     let status: String = sqlx::query_scalar("SELECT status FROM roots WHERE id = 'lib'")
@@ -174,29 +137,11 @@ async fn scan_errors() {
     app.user("bob", false).await;
     let bob = app.login("bob").await;
 
-    let (status, body) = app
-        .send(
-            Req::post("/api/admin/scan")
-                .token(&bob)
-                .json(json!({"root": "lib"})),
-        )
-        .await;
+    let (status, body) = app.start_scan(&bob, "lib").await;
     assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
-    let (status, body) = app
-        .send(
-            Req::post("/api/admin/scan")
-                .token(&token)
-                .json(json!({"root": "nope"})),
-        )
-        .await;
+    let (status, body) = app.start_scan(&token, "nope").await;
     assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
-    let (status, body) = app
-        .send(
-            Req::post("/api/admin/scan")
-                .token(&token)
-                .json(json!({"root": "cloud"})),
-        )
-        .await;
+    let (status, body) = app.start_scan(&token, "cloud").await;
     assert_error(
         status,
         &body,

@@ -169,7 +169,7 @@ async fn detail_errors() {
 
     let (status, body) = app.send(Req::get("/api/works/1")).await;
     assert_error(status, &body, StatusCode::UNAUTHORIZED, "unauthorized");
-    let media = app.media_token(user, token_version(&app, user).await);
+    let media = app.media_token_for(user).await;
     let (status, body) = app.send(Req::get("/api/works/1").token(&media)).await;
     assert_error(status, &body, StatusCode::UNAUTHORIZED, "unauthorized");
     for path in ["/api/works/99", "/api/works/abc", "/api/works/0"] {
@@ -190,14 +190,6 @@ async fn detail_errors() {
     .await;
     let (status, body) = app.send(Req::get("/api/works/1").token(&token)).await;
     assert_error(status, &body, StatusCode::PAYLOAD_TOO_LARGE, "too_large");
-}
-
-async fn token_version(app: &App, user: i64) -> i64 {
-    sqlx::query_scalar("SELECT token_version FROM users WHERE id = ?")
-        .bind(user)
-        .fetch_one(&app.db.sqlite().unwrap().read)
-        .await
-        .unwrap()
 }
 
 fn write_cover(app: &App, id: i64, width: u32, height: u32) -> Vec<u8> {
@@ -246,7 +238,7 @@ async fn covers_thumbnails_and_placeholders() {
     assert_eq!(status, StatusCode::OK);
 
     // Image elements cannot send headers, so a media token in the URL works.
-    let media = app.media_token(user, token_version(&app, user).await);
+    let media = app.media_token_for(user).await;
     let (status, _, bytes) = app
         .send_raw(Req::get(&format!(
             "/api/works/1/cover?size=thumb&token={media}"
@@ -352,7 +344,7 @@ async fn a_cover_takes_the_media_token_from_its_cookie() {
     let token = app.login("alice").await;
     seed(&app).await;
     let original = write_cover(&app, 1, 600, 400);
-    let media = app.media_token(user, token_version(&app, user).await);
+    let media = app.media_token_for(user).await;
     let get = |cookie: String| {
         Req::get("/api/works/1/cover?v=1").header("cookie", &format!("theme=dark; {cookie}"))
     };
@@ -393,7 +385,7 @@ async fn a_cover_takes_the_media_token_from_its_cookie() {
 
     // A revoked token keeps a valid signature. It must not hide a fresh
     // token in the other cookie.
-    let fresh = app.media_token(user, token_version(&app, user).await);
+    let fresh = app.media_token_for(user).await;
     for cookie in [
         format!("__Secure-kikoeru-media={media}; kikoeru-media={fresh}"),
         format!("kikoeru-media={media}; __Secure-kikoeru-media={fresh}"),
@@ -409,7 +401,7 @@ async fn the_cover_cookie_opens_no_other_media_route() {
     let user = app.user("alice", true).await;
     app.login("alice").await;
     seed(&app).await;
-    let media = app.media_token(user, token_version(&app, user).await);
+    let media = app.media_token_for(user).await;
     for uri in ["/api/tracks/1/stream", "/api/works/1/download"] {
         let (status, _, _) = app
             .send_raw(Req::get(uri).header("cookie", &format!("kikoeru-media={media}")))

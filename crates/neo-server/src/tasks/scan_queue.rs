@@ -8,7 +8,7 @@
 //! finds its position (book/src/contract.md, `TaskSnapshot`).
 
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     sync::{Arc, Mutex},
 };
 
@@ -91,6 +91,23 @@ impl ScanQueue {
             .iter()
             .position(|&w| w == id)
             .map(|index| index + 1 + ahead)
+    }
+
+    /// Snapshot of every queued scan's 1-based position under a single lock.
+    pub(super) fn positions(&self) -> HashMap<i64, usize> {
+        let state = self.lock();
+        let mut map =
+            HashMap::with_capacity(state.waiting.len() + usize::from(state.starting.is_some()));
+        let mut next = 1usize;
+        if let Some(id) = state.starting {
+            map.insert(id, next);
+            next += 1;
+        }
+        for &id in &state.waiting {
+            map.insert(id, next);
+            next += 1;
+        }
+        map
     }
 
     fn leave(&self, id: i64) {

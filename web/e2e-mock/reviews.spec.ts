@@ -1,26 +1,11 @@
-import { mkdirSync } from 'node:fs';
-import { join } from 'node:path';
 import { expect, test, type Page, type TestInfo } from '@playwright/test';
+import { shotter, signIn } from './helpers';
 
 // The mock seeds two reviews from contract/reviews/: 示例作品一 (work 12)
 // with 4 stars and a text, and the missing 示例作品四 (work 15) with a text
 // only (src/lib/api/mock-reviews.ts). 示例作品二 (work 13) has none.
 
-async function signIn(page: Page) {
-	await page.goto('/login');
-	await page.getByRole('textbox', { name: '用户名' }).fill('admin');
-	await page.getByLabel('密码').fill('any password');
-	await page.getByRole('button', { name: '登录' }).click();
-	await expect(page.getByRole('heading', { name: '资料库', level: 1 })).toBeVisible();
-}
-
-async function shot(page: Page, testInfo: TestInfo, name: string) {
-	const dir = process.env.KIKOERU_MOCK_SCREENSHOTS;
-	if (!dir) return;
-	mkdirSync(dir, { recursive: true });
-	await page.waitForLoadState('networkidle');
-	await page.screenshot({ path: join(dir, `reviews-${name}-${testInfo.project.name}.png`) });
-}
+const shot = shotter('reviews', { networkIdle: true });
 
 const card = (page: Page, title: string) =>
 	page.getByRole('article').filter({ has: page.getByRole('heading', { name: title, exact: true }) });

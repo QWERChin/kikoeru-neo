@@ -53,6 +53,31 @@ async fn list(app: &App, token: &str) -> Vec<Value> {
     body.as_array().unwrap().clone()
 }
 
+async fn post_root(app: &App, token: &str, body: Value) -> (StatusCode, Value) {
+    app.send(Req::post("/api/admin/roots").token(token).json(body))
+        .await
+}
+
+async fn put_root(app: &App, token: &str, id: &str, body: Value) -> (StatusCode, Value) {
+    app.send(
+        Req::put(&format!("/api/admin/roots/{id}"))
+            .token(token)
+            .json(body),
+    )
+    .await
+}
+
+async fn delete_root(app: &App, token: &str, id: &str) -> (StatusCode, Value) {
+    app.send(Req::delete(&format!("/api/admin/roots/{id}")).token(token))
+        .await
+}
+
+fn skipped_openlist(id: &str) -> Value {
+    let mut request = unreachable_openlist(id);
+    request["skip_check"] = json!(true);
+    request
+}
+
 async fn password_path(app: &App, id: &str) -> std::path::PathBuf {
     let stored = neo_db::roots::list_stored(&app.db)
         .await
@@ -68,27 +93,14 @@ async fn password_path(app: &App, id: &str) -> std::path::PathBuf {
 #[tokio::test]
 async fn a_rejected_commit_keeps_the_old_credentials_and_reclaims_only_orphans() {
     let (app, token) = setup().await;
-    let mut request = unreachable_openlist("remote");
-    request["skip_check"] = json!(true);
-    let (status, _) = app
-        .send(
-            Req::post("/api/admin/roots")
-                .token(&token)
-                .json(request.clone()),
-        )
-        .await;
+    let mut request = skipped_openlist("remote");
+    let (status, _) = post_root(&app, &token, request.clone()).await;
     assert_eq!(status, StatusCode::CREATED);
     let old = password_path(&app, "remote").await;
     app.exec("CREATE TRIGGER reject_root BEFORE UPDATE ON root_settings BEGIN SELECT RAISE(ABORT, 'injected root commit failure'); END;").await;
     request["settings"]["url"] = json!("http://new.test/");
     request["settings"]["password"] = json!("replacement-password");
-    let (status, body) = app
-        .send(
-            Req::put("/api/admin/roots/remote")
-                .token(&token)
-                .json(request),
-        )
-        .await;
+    let (status, body) = put_root(&app, &token, "remote", request).await;
     assert_error(
         status,
         &body,
@@ -115,15 +127,8 @@ async fn a_rejected_commit_keeps_the_old_credentials_and_reclaims_only_orphans()
 #[tokio::test]
 async fn password_reuse_checks_the_committed_address_when_the_registry_is_stale() {
     let (app, token) = setup().await;
-    let mut request = unreachable_openlist("remote");
-    request["skip_check"] = json!(true);
-    let (status, _) = app
-        .send(
-            Req::post("/api/admin/roots")
-                .token(&token)
-                .json(request.clone()),
-        )
-        .await;
+    let mut request = skipped_openlist("remote");
+    let (status, _) = post_root(&app, &token, request.clone()).await;
     assert_eq!(status, StatusCode::CREATED);
     // Model a successful commit whose acknowledgement never reached the
     // handler. The registry still holds the previous committed edit.
@@ -143,13 +148,7 @@ async fn password_reuse_checks_the_committed_address_when_the_registry_is_stale(
         .as_object_mut()
         .unwrap()
         .remove("password");
-    let (status, body) = app
-        .send(
-            Req::put("/api/admin/roots/remote")
-                .token(&token)
-                .json(request),
-        )
-        .await;
+    let (status, body) = put_root(&app, &token, "remote", request).await;
     assert_error(status, &body, StatusCode::BAD_REQUEST, "invalid_request");
     assert_eq!(
         std::fs::read_to_string(password_path(&app, "remote").await).unwrap(),
@@ -160,15 +159,8 @@ async fn password_reuse_checks_the_committed_address_when_the_registry_is_stale(
 #[tokio::test]
 async fn cleanup_keeps_old_files_until_the_reference_change_is_durable() {
     let (app, token) = setup().await;
-    let mut request = unreachable_openlist("remote");
-    request["skip_check"] = json!(true);
-    let (status, _) = app
-        .send(
-            Req::post("/api/admin/roots")
-                .token(&token)
-                .json(request.clone()),
-        )
-        .await;
+    let mut request = skipped_openlist("remote");
+    let (status, _) = post_root(&app, &token, request.clone()).await;
     assert_eq!(status, StatusCode::CREATED);
     let old = password_path(&app, "remote").await;
     app.exec("PRAGMA busy_timeout = 0").await;
@@ -178,13 +170,7 @@ async fn cleanup_keeps_old_files_until_the_reference_change_is_durable() {
         .await
         .unwrap();
     request["settings"]["password"] = json!("replacement-password");
-    let (status, body) = app
-        .send(
-            Req::put("/api/admin/roots/remote")
-                .token(&token)
-                .json(request),
-        )
-        .await;
+    let (status, body) = put_root(&app, &token, "remote", request).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let new = password_path(&app, "remote").await;
     assert_ne!(old, new);
@@ -209,13 +195,7 @@ async fn a_local_root_is_added_listed_and_scanned_without_a_restart() {
     std::fs::create_dir_all(extra.join("RJ123456")).unwrap();
     std::fs::write(extra.join("RJ123456/01.mp3"), b"audio").unwrap();
 
-    let (status, body) = app
-        .send(
-            Req::post("/api/admin/roots")
-                .token(&token)
-                .json(local("extra", &extra)),
-        )
-        .await;
+    let (status, body) = post_root(&app, &token, local("extra", &extra)).await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
     assert_eq!(body["id"], "extra");
     assert_eq!(body["source"], "db");
@@ -227,13 +207,7 @@ async fn a_local_root_is_added_listed_and_scanned_without_a_restart() {
     let ids: Vec<_> = roots.iter().map(|r| r["id"].as_str().unwrap()).collect();
     assert_eq!(ids, ["lib", "cloud", "extra"], "config roots come first");
 
-    let (status, body) = app
-        .send(
-            Req::post("/api/admin/scan")
-                .token(&token)
-                .json(json!({"root": "extra"})),
-        )
-        .await;
+    let (status, body) = app.start_scan(&token, "extra").await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
 }
 
@@ -269,31 +243,13 @@ async fn invalid_roots_are_rejected() {
                             "username": "u", "password": "p", "list_concurrency": 0}}),
     ];
     for case in cases {
-        let (status, body) = app
-            .send(
-                Req::post("/api/admin/roots")
-                    .token(&token)
-                    .json(case.clone()),
-            )
-            .await;
+        let (status, body) = post_root(&app, &token, case).await;
         assert_error(status, &body, StatusCode::BAD_REQUEST, "invalid_request");
     }
-    let (status, body) = app
-        .send(
-            Req::post("/api/admin/roots")
-                .token(&token)
-                .json(local("lib", &dir)),
-        )
-        .await;
+    let (status, body) = post_root(&app, &token, local("lib", &dir)).await;
     assert_error(status, &body, StatusCode::CONFLICT, "root_exists");
     let alice = app.login("alice").await;
-    let (status, _) = app
-        .send(
-            Req::post("/api/admin/roots")
-                .token(&alice)
-                .json(local("extra", &dir)),
-        )
-        .await;
+    let (status, _) = post_root(&app, &alice, local("extra", &dir)).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(list(&app, &token).await.len(), 2);
 }
@@ -301,13 +257,7 @@ async fn invalid_roots_are_rejected() {
 #[tokio::test]
 async fn an_unreachable_openlist_is_saved_only_when_asked() {
     let (app, token) = setup().await;
-    let (status, body) = app
-        .send(
-            Req::post("/api/admin/roots")
-                .token(&token)
-                .json(unreachable_openlist("remote")),
-        )
-        .await;
+    let (status, body) = post_root(&app, &token, unreachable_openlist("remote")).await;
     assert_error(
         status,
         &body,
@@ -317,11 +267,7 @@ async fn an_unreachable_openlist_is_saved_only_when_asked() {
     let password = app.data_dir().join("secrets/roots/remote.password");
     assert!(!password.exists(), "nothing is saved when the check fails");
 
-    let mut request = unreachable_openlist("remote");
-    request["skip_check"] = json!(true);
-    let (status, body) = app
-        .send(Req::post("/api/admin/roots").token(&token).json(request))
-        .await;
+    let (status, body) = post_root(&app, &token, skipped_openlist("remote")).await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
     assert_eq!(body["settings"]["password_set"], true);
     assert!(!body.to_string().contains("secret"), "{body}");
@@ -336,24 +282,14 @@ async fn an_unreachable_openlist_is_saved_only_when_asked() {
     let roots = list(&app, &token).await;
     assert!(!serde_json::to_string(&roots).unwrap().contains("secret"));
 
-    let (status, body) = app
-        .send(
-            Req::post("/api/admin/roots")
-                .token(&token)
-                .json(local("remote", app.data_dir())),
-        )
-        .await;
+    let (status, body) = post_root(&app, &token, local("remote", app.data_dir())).await;
     assert_error(status, &body, StatusCode::CONFLICT, "root_exists");
 }
 
 #[tokio::test]
 async fn a_stored_root_is_edited_in_place() {
     let (app, token) = setup().await;
-    let mut request = unreachable_openlist("remote");
-    request["skip_check"] = json!(true);
-    let (status, _) = app
-        .send(Req::post("/api/admin/roots").token(&token).json(request))
-        .await;
+    let (status, _) = post_root(&app, &token, skipped_openlist("remote")).await;
     assert_eq!(status, StatusCode::CREATED);
     let password = password_path(&app, "remote").await;
     app.exec(
@@ -365,18 +301,18 @@ async fn a_stored_root_is_edited_in_place() {
     .await;
 
     // No password keeps the saved one.
-    let (status, body) = app
-        .send(
-            Req::put("/api/admin/roots/remote")
-                .token(&token)
-                .json(json!({
-                    "display_name": "Renamed",
-                    "skip_check": true,
-                    "settings": {"type": "openlist", "url": "http://127.0.0.1:9",
-                                 "base_path": "/other", "username": "u", "link_rate": 2.0},
-                })),
-        )
-        .await;
+    let (status, body) = put_root(
+        &app,
+        &token,
+        "remote",
+        json!({
+            "display_name": "Renamed",
+            "skip_check": true,
+            "settings": {"type": "openlist", "url": "http://127.0.0.1:9",
+                         "base_path": "/other", "username": "u", "link_rate": 2.0},
+        }),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["display_name"], "Renamed");
     assert_eq!(body["settings"]["base_path"], "/other");
@@ -392,99 +328,83 @@ async fn a_stored_root_is_edited_in_place() {
     // Only the name and limits change, so the digest stays.
     app.exec("UPDATE work_locations SET listing_hash = 'digest'")
         .await;
-    let (status, body) = app
-        .send(
-            Req::put("/api/admin/roots/remote")
-                .token(&token)
-                .json(json!({
-                    "display_name": "Renamed again",
-                    "skip_check": true,
-                    "settings": {"type": "openlist", "url": "http://127.0.0.1:9/",
-                                 "base_path": "/other", "username": "u", "link_rate": 3.0},
-                })),
-        )
-        .await;
+    let (status, body) = put_root(
+        &app,
+        &token,
+        "remote",
+        json!({
+            "display_name": "Renamed again",
+            "skip_check": true,
+            "settings": {"type": "openlist", "url": "http://127.0.0.1:9/",
+                         "base_path": "/other", "username": "u", "link_rate": 3.0},
+        }),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(digest(&app).await.as_deref(), Some("digest"));
 
     // A new server address needs the password again, so the saved one is
     // never sent anywhere else.
-    let (status, body) = app
-        .send(
-            Req::put("/api/admin/roots/remote")
-                .token(&token)
-                .json(json!({
-                    "display_name": "Renamed",
-                    "skip_check": true,
-                    "settings": {"type": "openlist", "url": "http://198.51.100.7:5244",
-                                 "base_path": "/other", "username": "u"},
-                })),
-        )
-        .await;
+    let (status, body) = put_root(
+        &app,
+        &token,
+        "remote",
+        json!({
+            "display_name": "Renamed",
+            "skip_check": true,
+            "settings": {"type": "openlist", "url": "http://198.51.100.7:5244",
+                         "base_path": "/other", "username": "u"},
+        }),
+    )
+    .await;
     assert_error(status, &body, StatusCode::BAD_REQUEST, "invalid_request");
 
     // Turning it into a local root drops the password.
     let dir = app.data_dir().join("extra");
     std::fs::create_dir_all(&dir).unwrap();
-    let (status, body) = app
-        .send(
-            Req::put("/api/admin/roots/remote")
-                .token(&token)
-                .json(json!({
-                    "display_name": "Local now",
-                    "settings": {"type": "local", "path": dir.display().to_string()},
-                })),
-        )
-        .await;
+    let (status, body) = put_root(
+        &app,
+        &token,
+        "remote",
+        json!({
+            "display_name": "Local now",
+            "settings": {"type": "local", "path": dir.display().to_string()},
+        }),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["kind"], "local");
     assert!(!password.exists());
 
     // Back to OpenList needs a password again.
-    let (status, body) = app
-        .send(
-            Req::put("/api/admin/roots/remote")
-                .token(&token)
-                .json(json!({
-                    "display_name": "Remote",
-                    "skip_check": true,
-                    "settings": {"type": "openlist", "url": "http://127.0.0.1:9",
-                                 "base_path": "/voice", "username": "u"},
-                })),
-        )
-        .await;
+    let (status, body) = put_root(
+        &app,
+        &token,
+        "remote",
+        json!({
+            "display_name": "Remote",
+            "skip_check": true,
+            "settings": {"type": "openlist", "url": "http://127.0.0.1:9",
+                         "base_path": "/voice", "username": "u"},
+        }),
+    )
+    .await;
     assert_error(status, &body, StatusCode::BAD_REQUEST, "invalid_request");
 
     let local_lib = json!({
         "display_name": "Lib",
         "settings": {"type": "local", "path": dir.display().to_string()},
     });
-    let (status, body) = app
-        .send(
-            Req::put("/api/admin/roots/lib")
-                .token(&token)
-                .json(local_lib.clone()),
-        )
-        .await;
+    let (status, body) = put_root(&app, &token, "lib", local_lib.clone()).await;
     assert_error(status, &body, StatusCode::CONFLICT, "root_read_only");
-    let (status, body) = app
-        .send(
-            Req::put("/api/admin/roots/absent")
-                .token(&token)
-                .json(local_lib),
-        )
-        .await;
+    let (status, body) = put_root(&app, &token, "absent", local_lib).await;
     assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
 }
 
 #[tokio::test]
 async fn removing_a_root_marks_its_works_missing() {
     let (app, token) = setup().await;
-    let mut request = unreachable_openlist("remote");
-    request["skip_check"] = json!(true);
-    let (status, _) = app
-        .send(Req::post("/api/admin/roots").token(&token).json(request))
-        .await;
+    let (status, _) = post_root(&app, &token, skipped_openlist("remote")).await;
     assert_eq!(status, StatusCode::CREATED);
     let password = password_path(&app, "remote").await;
     app.exec(
@@ -502,19 +422,13 @@ async fn removing_a_root_marks_its_works_missing() {
     )
     .await;
 
-    let (status, body) = app
-        .send(Req::delete("/api/admin/roots/remote").token(&token))
-        .await;
+    let (status, body) = delete_root(&app, &token, "remote").await;
     assert_error(status, &body, StatusCode::CONFLICT, "scan_running");
     app.exec("UPDATE tasks SET state = 'cancelled'").await;
 
-    let (status, body) = app
-        .send(Req::delete("/api/admin/roots/lib").token(&token))
-        .await;
+    let (status, body) = delete_root(&app, &token, "lib").await;
     assert_error(status, &body, StatusCode::CONFLICT, "root_read_only");
-    let (status, _) = app
-        .send(Req::delete("/api/admin/roots/remote").token(&token))
-        .await;
+    let (status, _) = delete_root(&app, &token, "remote").await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     assert!(!password.exists());
     assert_eq!(list(&app, &token).await.len(), 2);
@@ -532,9 +446,7 @@ async fn removing_a_root_marks_its_works_missing() {
             .unwrap();
     assert!(track_missing);
 
-    let (status, body) = app
-        .send(Req::delete("/api/admin/roots/remote").token(&token))
-        .await;
+    let (status, body) = delete_root(&app, &token, "remote").await;
     assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
 }
 
@@ -543,13 +455,7 @@ async fn removing_the_root_of_a_kept_copy_hands_it_to_another_root() {
     let (app, token) = setup().await;
     let extra = app.data_dir().join("extra");
     std::fs::create_dir_all(&extra).unwrap();
-    let (status, _) = app
-        .send(
-            Req::post("/api/admin/roots")
-                .token(&token)
-                .json(local("extra", &extra)),
-        )
-        .await;
+    let (status, _) = post_root(&app, &token, local("extra", &extra)).await;
     assert_eq!(status, StatusCode::CREATED);
     // The copy in `extra` is the kept one and the copy in `lib` points at it.
     app.exec(
@@ -565,9 +471,7 @@ async fn removing_the_root_of_a_kept_copy_hands_it_to_another_root() {
            VALUES (2, 1, 2, CAST('01.mp3' AS BLOB), '01.mp3', 'a', 'audio', 5, 1);",
     )
     .await;
-    let (status, _) = app
-        .send(Req::delete("/api/admin/roots/extra").token(&token))
-        .await;
+    let (status, _) = delete_root(&app, &token, "extra").await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     let duplicate_of: Option<i64> =
         sqlx::query_scalar("SELECT duplicate_of FROM tracks WHERE id = 2")
@@ -589,13 +493,7 @@ async fn a_root_being_scanned_keeps_its_location() {
     let other = app.data_dir().join("other");
     std::fs::create_dir_all(&extra).unwrap();
     std::fs::create_dir_all(&other).unwrap();
-    let (status, _) = app
-        .send(
-            Req::post("/api/admin/roots")
-                .token(&token)
-                .json(local("extra", &extra)),
-        )
-        .await;
+    let (status, _) = post_root(&app, &token, local("extra", &extra)).await;
     assert_eq!(status, StatusCode::CREATED);
     app.exec(
         "INSERT INTO tasks (kind, dedupe_key, state, payload, created_at, updated_at)
@@ -603,21 +501,9 @@ async fn a_root_being_scanned_keeps_its_location() {
     )
     .await;
     let edit = |name: &str, path: &std::path::Path| json!({"display_name": name, "settings": {"type": "local", "path": path.display().to_string()}});
-    let (status, body) = app
-        .send(
-            Req::put("/api/admin/roots/extra")
-                .token(&token)
-                .json(edit("Extra", &other)),
-        )
-        .await;
+    let (status, body) = put_root(&app, &token, "extra", edit("Extra", &other)).await;
     assert_error(status, &body, StatusCode::CONFLICT, "scan_running");
-    let (status, body) = app
-        .send(
-            Req::put("/api/admin/roots/extra")
-                .token(&token)
-                .json(edit("Renamed", &extra)),
-        )
-        .await;
+    let (status, body) = put_root(&app, &token, "extra", edit("Renamed", &extra)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
 }
 
@@ -633,9 +519,7 @@ async fn scan_settings_are_saved_checked_and_reported() {
     let mut request = local("extra", &extra);
     request["settings"]["watch"] = json!(true);
     request["settings"]["auto_scan_interval"] = json!(600);
-    let (status, body) = app
-        .send(Req::post("/api/admin/roots").token(&token).json(request))
-        .await;
+    let (status, body) = post_root(&app, &token, request).await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
     assert_eq!(body["settings"]["watch"], true);
     assert_eq!(body["settings"]["auto_scan_interval"], 600);
@@ -645,16 +529,16 @@ async fn scan_settings_are_saved_checked_and_reported() {
     assert_eq!(body["watching"], false);
 
     // Left out, watch takes the server's default, which is off.
-    let (status, body) = app
-        .send(
-            Req::put("/api/admin/roots/extra")
-                .token(&token)
-                .json(json!({
-                    "display_name": "Extra",
-                    "settings": {"type": "local", "path": extra.display().to_string()},
-                })),
-        )
-        .await;
+    let (status, body) = put_root(
+        &app,
+        &token,
+        "extra",
+        json!({
+            "display_name": "Extra",
+            "settings": {"type": "local", "path": extra.display().to_string()},
+        }),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["settings"]["watch"], false);
     assert_eq!(body["settings"]["auto_scan_interval"], Value::Null);
@@ -666,51 +550,33 @@ async fn scan_settings_are_saved_checked_and_reported() {
 
     let mut too_often = local("other", &extra);
     too_often["settings"]["auto_scan_interval"] = json!(299);
-    let mut remote_too_often = unreachable_openlist("remote");
-    remote_too_often["skip_check"] = json!(true);
+    let mut remote_too_often = skipped_openlist("remote");
     remote_too_often["settings"]["auto_scan_interval"] = json!(1799);
     for case in [too_often, remote_too_often] {
-        let (status, body) = app
-            .send(Req::post("/api/admin/roots").token(&token).json(case))
-            .await;
+        let (status, body) = post_root(&app, &token, case).await;
         assert_error(status, &body, StatusCode::BAD_REQUEST, "invalid_request");
     }
 
     // A remote root cannot be watched, so asking for it is refused rather
     // than saved without a watcher.
-    let mut openlist = unreachable_openlist("remote");
-    openlist["skip_check"] = json!(true);
+    let openlist = skipped_openlist("remote");
     let mut webdav = openlist.clone();
     webdav["settings"]["type"] = json!("webdav");
     for mut case in [openlist, webdav] {
-        let (status, body) = app
-            .send(
-                Req::post("/api/admin/roots")
-                    .token(&token)
-                    .json(case.clone()),
-            )
-            .await;
+        let (status, body) = post_root(&app, &token, case.clone()).await;
         assert_eq!(status, StatusCode::CREATED, "{body}");
         case["settings"]["watch"] = json!(true);
-        let (status, body) = app
-            .send(
-                Req::put("/api/admin/roots/remote")
-                    .token(&token)
-                    .json(json!({"display_name": "Watched", "settings": case["settings"], "skip_check": true})),
-            )
-            .await;
+        let (status, body) = put_root(
+            &app,
+            &token,
+            "remote",
+            json!({"display_name": "Watched", "settings": case["settings"], "skip_check": true}),
+        )
+        .await;
         assert_error(status, &body, StatusCode::BAD_REQUEST, "invalid_request");
-        let (status, _) = app
-            .send(Req::delete("/api/admin/roots/remote").token(&token))
-            .await;
+        let (status, _) = delete_root(&app, &token, "remote").await;
         assert_eq!(status, StatusCode::NO_CONTENT);
-        let (status, body) = app
-            .send(
-                Req::post("/api/admin/roots")
-                    .token(&token)
-                    .json(case.clone()),
-            )
-            .await;
+        let (status, body) = post_root(&app, &token, case).await;
         assert_error(status, &body, StatusCode::BAD_REQUEST, "invalid_request");
         assert!(
             list(&app, &token).await.iter().all(|r| r["id"] != "remote"),

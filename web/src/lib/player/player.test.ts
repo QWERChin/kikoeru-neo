@@ -4,6 +4,7 @@ import prepareReadyHls from '../../../../contract/m6/prepare-ready-hls.json';
 import trackVideo from '../../../../contract/m6/track-video.json';
 import type { TrackItem, WorkDetail } from '../api/types';
 import type { PrepareResponse } from '../api/types';
+import { throwingStorage } from '../test/storage';
 
 // The player talks to the API through these modules; each test decides when
 // prepare answers.
@@ -590,15 +591,7 @@ describe('Player', () => {
 		});
 
 		it('keeps working when storage throws', () => {
-			const broken = {
-				getItem: () => {
-					throw new Error('blocked');
-				},
-				setItem: () => {
-					throw new Error('blocked');
-				}
-			};
-			const player = new Player({ volumeStorage: broken });
+			const player = new Player({ volumeStorage: throwingStorage });
 			expect(player.volume).toBe(1);
 			expect(() => player.setVolume(0.2)).not.toThrow();
 			expect(player.volume).toBe(0.2);

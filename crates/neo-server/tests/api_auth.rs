@@ -652,23 +652,12 @@ async fn a_successful_login_does_not_erase_previous_failures() {
 
 #[tokio::test]
 async fn every_answer_refuses_framing_and_api_answers_are_not_stored() {
-    use axum::{
-        body::Body,
-        http::{Request, header},
-    };
-    use tower::ServiceExt;
+    use axum::http::header;
     let app = app().await;
     app.user("alice", true).await;
-    let login = Request::post("/api/auth/login")
-        .header(header::CONTENT_TYPE, "application/json")
-        .extension(axum::extract::ConnectInfo(
-            "192.0.2.10:40000".parse::<std::net::SocketAddr>().unwrap(),
-        ))
-        .body(Body::from(
-            json!({"name": "alice", "password": PASSWORD}).to_string(),
-        ))
-        .unwrap();
-    let response = app.router.clone().oneshot(login).await.unwrap();
+    let response = app
+        .response(Req::post("/api/auth/login").json(json!({"name": "alice", "password": PASSWORD})))
+        .await;
     assert_eq!(response.status(), StatusCode::OK);
     let headers = response.headers();
     assert_eq!(headers[header::CACHE_CONTROL], "no-store", "a token answer");

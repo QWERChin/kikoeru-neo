@@ -57,10 +57,18 @@ pub async fn set_favorite(
 }
 
 pub async fn circles(pool: &crate::Pool) -> Result<Vec<CircleCount>, LibraryError> {
+    // Aggregate from `works_active_circle` first so each circle is joined once
+    // instead of once per work and GROUP BY streams directly from the index.
     sqlx::query!(
-        r#"SELECT c.id AS "id!", c.name, COUNT(*) AS "work_count!: i64"
-           FROM circles c JOIN works w ON w.circle_id = c.id AND w.missing_at IS NULL
-           GROUP BY c.id ORDER BY c.name, c.id"#
+        r#"SELECT c.id AS "id!", c.name, wc.work_count AS "work_count!: i64"
+           FROM (
+               SELECT circle_id, COUNT(*) AS work_count
+               FROM works
+               WHERE missing_at IS NULL AND circle_id IS NOT NULL
+               GROUP BY circle_id
+           ) wc
+           JOIN circles c ON c.id = wc.circle_id
+           ORDER BY c.name, c.id"#
     )
     .fetch_all(pool)
     .await?
@@ -76,12 +84,18 @@ pub async fn circles(pool: &crate::Pool) -> Result<Vec<CircleCount>, LibraryErro
 }
 
 pub async fn vas(pool: &crate::Pool) -> Result<Vec<VaCount>, LibraryError> {
+    // Aggregate over covering index `work_vas_va`, excluding missing works via
+    // partial index `works_missing_id` so the works table is never scanned.
     sqlx::query!(
-        r#"SELECT v.id AS "id!", v.name, COUNT(*) AS "work_count!: i64"
-           FROM vas v
-           JOIN work_vas wv ON wv.va_id = v.id
-           JOIN works w ON w.id = wv.work_id AND w.missing_at IS NULL
-           GROUP BY v.id ORDER BY v.name, v.id"#
+        r#"SELECT v.id AS "id!", v.name, wv.work_count AS "work_count!: i64"
+           FROM (
+               SELECT va_id, COUNT(*) AS work_count
+               FROM work_vas
+               WHERE work_id NOT IN (SELECT id FROM works WHERE missing_at IS NOT NULL)
+               GROUP BY va_id
+           ) wv
+           JOIN vas v ON v.id = wv.va_id
+           ORDER BY v.name, v.id"#
     )
     .fetch_all(pool)
     .await?
@@ -97,12 +111,18 @@ pub async fn vas(pool: &crate::Pool) -> Result<Vec<VaCount>, LibraryError> {
 }
 
 pub async fn tags(pool: &crate::Pool) -> Result<Vec<TagCount>, LibraryError> {
+    // Aggregate over covering index `work_tags_tag`, excluding missing works via
+    // partial index `works_missing_id`.
     sqlx::query!(
-        r#"SELECT t.id AS "id!", t.name, COUNT(*) AS "work_count!: i64"
-           FROM tags t
-           JOIN work_tags wt ON wt.tag_id = t.id
-           JOIN works w ON w.id = wt.work_id AND w.missing_at IS NULL
-           GROUP BY t.id ORDER BY t.name, t.id"#
+        r#"SELECT t.id AS "id!", t.name, wt.work_count AS "work_count!: i64"
+           FROM (
+               SELECT tag_id, COUNT(*) AS work_count
+               FROM work_tags
+               WHERE work_id NOT IN (SELECT id FROM works WHERE missing_at IS NOT NULL)
+               GROUP BY tag_id
+           ) wt
+           JOIN tags t ON t.id = wt.tag_id
+           ORDER BY t.name, t.id"#
     )
     .fetch_all(pool)
     .await?

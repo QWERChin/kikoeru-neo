@@ -5,7 +5,8 @@
 // check with 502 upstream_error, so pages and the mock Playwright suite can
 // reach the failure branch.
 import type { ApiRequest, ApiResponse } from './transport';
-import type { ErrorCode, ErrorResponse, ProxyCheckResult, ServerSettings } from './types';
+import type { ProxyCheckResult, ServerSettings } from './types';
+import { mockError as errorResponse } from './mock-catalog';
 
 export const MOCK_UNREACHABLE_PROXY_HOST = 'unreachable.test';
 
@@ -45,10 +46,6 @@ export function normaliseProxy(raw: unknown): NormalisedProxy {
 }
 
 let stored: string | null = null;
-
-function errorResponse(status: number, code: ErrorCode, message: string): ApiResponse {
-	return { status, body: { error: { code, message } } satisfies ErrorResponse };
-}
 
 function proxyOf(body: unknown): NormalisedProxy {
 	return normaliseProxy((body as Partial<ServerSettings> | null)?.metadata_proxy);

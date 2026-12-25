@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE tracks SET duplicate_of = $1 WHERE id = $2 OR duplicate_of = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "9ac0f02b807e51f164de130891b5289ebb24aeb2b63390abbaaa11b332360cde"
+}

@@ -8,7 +8,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use neo_core::review;
+use neo_core::{dto::MAX_SAFE_INTEGER, review};
 use neo_db::{
     Db, Tx,
     import::{self as store, ImportedWork},
@@ -259,6 +259,44 @@ pub async fn verify(db: &Db, plan: &Plan, expected: &[(&'static str, u64)]) -> R
                 dangling.len(),
                 dangling[0].0
             );
+        }
+        // Verify integer domains required by API DTO conversions so imported
+        // rows can never trigger HTTP 500 when serialized.
+        let checks: &[(&str, &str)] = &[
+            (
+                "tags.id",
+                "SELECT COUNT(*) FROM tags WHERE id <= 0 OR id > ?1",
+            ),
+            (
+                "circles.id",
+                "SELECT COUNT(*) FROM circles WHERE id <= 0 OR id > ?1",
+            ),
+            (
+                "works.id",
+                "SELECT COUNT(*) FROM works WHERE id <= 0 OR id > ?1",
+            ),
+            (
+                "works.rate_count",
+                "SELECT COUNT(*) FROM works WHERE rate_count IS NOT NULL AND (rate_count < 0 OR rate_count > ?2)",
+            ),
+            (
+                "play_progress.position_ms",
+                "SELECT COUNT(*) FROM play_progress WHERE position_ms < 0 OR position_ms > ?1",
+            ),
+            (
+                "reviews",
+                "SELECT COUNT(*) FROM reviews WHERE (rating IS NOT NULL AND (rating < 1 OR rating > 5)) OR (updated_at IS NOT NULL AND (updated_at < -?1 OR updated_at > ?1))",
+            ),
+        ];
+        for &(label, sql) in checks {
+            let bad: i64 = sqlx::query_scalar(sql)
+                .bind(MAX_SAFE_INTEGER)
+                .bind(i64::from(u32::MAX))
+                .fetch_one(&sqlite.read)
+                .await?;
+            if bad > 0 {
+                bail!("{bad} rows in {label} have integers outside the API DTO range");
+            }
         }
     }
     for (table, want) in expected {

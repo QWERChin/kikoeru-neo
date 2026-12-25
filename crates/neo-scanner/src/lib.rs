@@ -16,12 +16,15 @@ mod works;
 
 pub use tracks::dedupe_work;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 use futures_util::StreamExt;
 
 use neo_db::Db;
 use neo_storage::{Storage, StorageError};
+
+/// Works reconciled or touched per short write transaction.
+const WRITE_BATCH: usize = 200;
 
 /// The most lines a scan keeps in its log. A broken library can produce
 /// one line per file, which nobody reads past the first few hundred.
@@ -164,6 +167,10 @@ pub async fn scan_root(
     // no database: a buffered future that is not being polled must not hold
     // a pool connection that the writes below wait for.
     let digests = tracks::stored_digests(db, root).await?;
+    let listed: HashSet<i64> = neo_db::scan::listed_locations(db, root.id)
+        .await?
+        .into_iter()
+        .collect();
     let listings: Vec<futures_util::future::BoxFuture<'_, _>> = present
         .iter()
         .map(|location| {
@@ -173,21 +180,74 @@ pub async fn scan_root(
         .collect();
     let mut listings =
         futures_util::stream::iter(listings).buffered(root.storage.list_concurrency().max(1));
+    let mut pending_touches: Vec<i64> = Vec::new();
+    let mut prefetched_tracks: std::collections::HashMap<i64, Vec<neo_db::scan::TrackRow>> =
+        std::collections::HashMap::new();
     for (done, location) in present.iter().enumerate() {
         if observer.is_cancelled() {
+            flush_touches(db, &mut pending_touches, now).await?;
             return cancel(db, &synced, &affected, root_order).await;
         }
         observer.progress(Stage::Tracks, done as u64, total);
         let listing = listings.next().await.expect("one listing per location");
         if observer.is_cancelled() {
+            flush_touches(db, &mut pending_touches, now).await?;
             return cancel(db, &synced, &affected, root_order).await;
         }
-        if tracks::apply_listing(db, root, location, listing, now, observer, &mut summary).await? {
+        // Prefetch existing tracks in chunks of WRITE_BATCH so rescans run
+        // one batch query per 200 locations instead of one query per work.
+        if done % WRITE_BATCH == 0 {
+            prefetched_tracks.clear();
+            let end = (done + WRITE_BATCH).min(present.len());
+            let ids: Vec<i64> = present[done..end]
+                .iter()
+                .filter(|loc| !loc.is_new_location)
+                .map(|loc| loc.location_id)
+                .collect();
+            if !ids.is_empty() {
+                for row in neo_db::scan::locations_tracks_batch(db, &ids).await? {
+                    prefetched_tracks
+                        .entry(row.location_id)
+                        .or_default()
+                        .push(row.track);
+                }
+            }
+        }
+        let existing_tracks = if location.is_new_location {
+            Some(Vec::new())
+        } else {
+            Some(
+                prefetched_tracks
+                    .remove(&location.location_id)
+                    .unwrap_or_default(),
+            )
+        };
+        let stored_digest = digests.get(&location.location_id).map(String::as_str);
+        let was_listed = listed.contains(&location.location_id);
+        if tracks::apply_listing(
+            db,
+            root,
+            location,
+            listing,
+            existing_tracks,
+            stored_digest,
+            was_listed,
+            &mut pending_touches,
+            now,
+            observer,
+            &mut summary,
+        )
+        .await?
+        {
             synced.insert(location.work_id);
         } else {
             failed.insert(location.work_id);
         }
+        if pending_touches.len() >= WRITE_BATCH {
+            flush_touches(db, &mut pending_touches, now).await?;
+        }
     }
+    flush_touches(db, &mut pending_touches, now).await?;
     observer.progress(Stage::Tracks, total, total);
     // A cancel that came in while the last location was synced.
     if observer.is_cancelled() {
@@ -202,17 +262,54 @@ pub async fn scan_root(
     // unlisted files might be the other candidate for an old path.
     // A cancel between works stops matching but still settles duplicates
     // for every work, since their tracks are already committed.
+    // Works with a single location, no duplicate links, and no pending
+    // imports are provable no-ops and skipped before opening a transaction.
+    let need_dedupe: HashSet<i64> = neo_db::scan::works_needing_dedupe(db)
+        .await?
+        .into_iter()
+        .collect();
+    let need_match: HashSet<i64> = neo_db::scan::works_with_pending_imports(db)
+        .await?
+        .into_iter()
+        .collect();
+    let to_reconcile: Vec<i64> = affected
+        .into_iter()
+        .filter(|id| need_dedupe.contains(id) || (!failed.contains(id) && need_match.contains(id)))
+        .collect();
     let mut cancelled = false;
-    for work_id in affected {
-        cancelled = cancelled || observer.is_cancelled();
-        let matching = (!cancelled && !failed.contains(&work_id)).then_some(&mut summary);
-        reconcile(db, work_id, root_order, matching).await?;
+    for batch in to_reconcile.chunks(WRITE_BATCH) {
+        let mut tx = db.begin().await?;
+        for &work_id in batch {
+            cancelled = cancelled || observer.is_cancelled();
+            if need_dedupe.contains(&work_id) {
+                tracks::dedupe_work(&mut tx, work_id, root_order).await?;
+            }
+            if !cancelled && !failed.contains(&work_id) && need_match.contains(&work_id) {
+                matching::match_work(&mut tx, work_id, &mut summary).await?;
+            }
+        }
+        tx.commit().await?;
     }
     if cancelled {
         return Err(ScanError::Cancelled);
     }
     set_root_status(db, root.id, "ok", Some(now)).await?;
     Ok(summary)
+}
+
+async fn flush_touches(
+    db: &Db,
+    pending_touches: &mut Vec<i64>,
+    now: i64,
+) -> Result<(), sqlx::Error> {
+    if pending_touches.is_empty() {
+        return Ok(());
+    }
+    let mut tx = db.begin().await?;
+    neo_db::scan::touch_listed_batch(&mut tx, pending_touches, now).await?;
+    tx.commit().await?;
+    pending_touches.clear();
+    Ok(())
 }
 
 /// Committed changes (synced tracks, locations marked missing) may have
@@ -224,27 +321,23 @@ async fn cancel(
     affected: &BTreeSet<i64>,
     root_order: &[String],
 ) -> Result<Summary, ScanError> {
-    for &work_id in synced.union(affected) {
-        reconcile(db, work_id, root_order, None).await?;
+    let need_dedupe: HashSet<i64> = neo_db::scan::works_needing_dedupe(db)
+        .await?
+        .into_iter()
+        .collect();
+    let to_dedupe: Vec<i64> = synced
+        .union(affected)
+        .copied()
+        .filter(|id| need_dedupe.contains(id))
+        .collect();
+    for batch in to_dedupe.chunks(WRITE_BATCH) {
+        let mut tx = db.begin().await?;
+        for &work_id in batch {
+            tracks::dedupe_work(&mut tx, work_id, root_order).await?;
+        }
+        tx.commit().await?;
     }
     Err(ScanError::Cancelled)
-}
-
-/// Settles duplicates and, when `summary` is given, matches imported
-/// progress, in one write transaction. A scan of another root cannot slip
-/// a new copy in between and make a path look ambiguous.
-async fn reconcile(
-    db: &Db,
-    work_id: i64,
-    root_order: &[String],
-    summary: Option<&mut Summary>,
-) -> Result<(), sqlx::Error> {
-    let mut tx = db.begin().await?;
-    tracks::dedupe_work(&mut tx, work_id, root_order).await?;
-    if let Some(summary) = summary {
-        matching::match_work(&mut tx, work_id, summary).await?;
-    }
-    tx.commit().await
 }
 
 async fn set_root_status(

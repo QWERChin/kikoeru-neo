@@ -1,0 +1,45 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT t.id AS \"id!\", t.name, wt.work_count AS \"work_count!: i64\"\n           FROM (\n               SELECT tag_id, COUNT(*) AS work_count\n               FROM work_tags\n               WHERE work_id NOT IN (SELECT id FROM works WHERE missing_at IS NOT NULL)\n               GROUP BY tag_id\n           ) wt\n           JOIN tags t ON t.id = wt.tag_id\n           ORDER BY t.name, t.id",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "tags",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "name",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tags",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "name": "work_count!: i64",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "4ada286ea6654f8d0421df3fd1b228d1187928cc4cdabe087a6f737efb21e12d"
+}

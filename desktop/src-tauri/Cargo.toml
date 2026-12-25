@@ -61,5 +61,6 @@ plist = "1"
 # For writing a synthetic old kikoeru database in the import test.
 # Use the server's SQLx source so SQLite has only one driver in the graph.
 sqlx = { git = "https://github.com/transact-rs/sqlx", rev = "ae659a0ca4e5e6708e589abc216f734deddb8e29", default-features = false, features = ["runtime-tokio", "sqlite-bundled"] }
+proptest = { version = "1", default-features = false, features = ["std"] }
 tempfile = "3"
 tokio = { version = "1", features = ["macros"] }

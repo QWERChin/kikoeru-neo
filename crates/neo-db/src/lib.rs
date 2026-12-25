@@ -261,6 +261,7 @@ pub mod legacy_state {
     pub use neo_core::db::legacy_state::*;
 
     dispatch! { legacy_state;
+        read fn has_any() -> sqlx::Result<bool>;
         tx fn put(state: &State) -> Result<(), sqlx::Error>;
         tx fn claim(work_id: i64, code: &str) -> Result<Claimed, sqlx::Error>;
     }
@@ -289,6 +290,7 @@ pub mod media {
         read fn work_code(work_id: i64) -> Result<Option<String>, sqlx::Error>;
         read fn work_files(work_id: i64) -> Result<Vec<TrackFile>, sqlx::Error>;
         read fn track_version(id: i64) -> Result<Option<(i64, Option<i64>, Option<i64>)>, sqlx::Error>;
+        read fn track_versions(ids: &[i64]) -> Result<Vec<(i64, i64, Option<i64>, Option<i64>)>, sqlx::Error>;
         read fn source_version(root_id: &str) -> Result<Option<i64>, sqlx::Error>;
         read fn cover_state(work_id: i64) -> Result<Option<CoverState>, sqlx::Error>;
     }
@@ -366,6 +368,7 @@ pub mod tasks {
 
     dispatch! { tasks;
         write fn enqueue(kind: &str, dedupe_key: Option<&str>, payload: &str, queue_limit: Option<i64>, now: i64) -> Result<Enqueued, sqlx::Error>;
+        write fn enqueue_batch(items: &[BatchEnqueueItem], now: i64) -> Result<BatchEnqueued, sqlx::Error>;
         read fn enqueue_commit_status(xid: &str) -> Result<CommitStatus, sqlx::Error>;
         read fn active_id(dedupe_key: &str) -> Result<Option<i64>, sqlx::Error>;
         read fn active_state(dedupe_key: &str) -> Result<Option<String>, sqlx::Error>;
@@ -402,11 +405,16 @@ pub mod users {
 
 pub mod works {
     pub use neo_core::db::works::*;
+    #[cfg(all(feature = "testing", feature = "postgres"))]
+    pub use neo_db_postgres::works::AFTER_LIST as AFTER_LIST_POSTGRES;
+    #[cfg(feature = "testing")]
+    pub use neo_db_sqlite::works::AFTER_LIST as AFTER_LIST_SQLITE;
 
     dispatch! { works;
         read fn count(query: &ListQuery) -> sqlx::Result<i64>;
         read fn summary(user_id: i64, work_id: i64) -> Result<Option<neo_core::dto::WorkSummary>, ListError>;
         read fn list(query: &ListQuery) -> Result<Vec<neo_core::dto::WorkSummary>, ListError>;
+        read fn page(query: &ListQuery) -> Result<(Vec<neo_core::dto::WorkSummary>, i64), ListError>;
         read fn exists(work_id: i64) -> sqlx::Result<bool>;
     }
 }
@@ -442,6 +450,16 @@ pub mod scan {
         tx fn tracks_at(work_id: i64, display_path: &str) -> sqlx::Result<Vec<i64>>;
         tx fn set_progress_track(user_id: i64, work_id: i64, track_id: i64, group_path: &str) -> sqlx::Result<()>;
         tx fn set_pending_state(user_id: i64, work_id: i64, state: &str) -> sqlx::Result<()>;
+        read fn missing_work_ids() -> sqlx::Result<Vec<i64>>;
+        read fn listed_locations(root_id: &str) -> sqlx::Result<Vec<i64>>;
+        tx fn insert_tracks_batch(work_id: i64, location_id: i64, tracks: &[NewTrack<'_>]) -> sqlx::Result<Vec<i64>>;
+        tx fn touch_listed_batch(location_ids: &[i64], now: i64) -> sqlx::Result<()>;
+        read fn works_needing_dedupe() -> sqlx::Result<Vec<i64>>;
+        read fn works_with_pending_imports() -> sqlx::Result<Vec<i64>>;
+        tx fn works_by_codes(codes: &[&str]) -> sqlx::Result<Vec<(String, i64)>>;
+        tx fn insert_works_batch(works: &[(&str, &str)], now: i64) -> sqlx::Result<Vec<i64>>;
+        tx fn insert_locations_batch(locs: &[NewLocation<'_>]) -> sqlx::Result<Vec<i64>>;
+        read fn locations_tracks_batch(location_ids: &[i64]) -> sqlx::Result<Vec<LocationTrackRow>>;
     }
 }
 

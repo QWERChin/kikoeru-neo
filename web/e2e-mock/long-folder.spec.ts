@@ -1,4 +1,5 @@
 import { expect, test } from '@playwright/test';
+import { signIn } from './helpers';
 
 // The real library's largest folder holds about 700 files. Drawing them in
 // one go took 400 ms on a phone-speed CPU, so the tree draws a first batch
@@ -6,11 +7,7 @@ import { expect, test } from '@playwright/test';
 const FILES = 700;
 
 test('a folder of 700 files opens with a first batch and fills in the rest', async ({ page }) => {
-	await page.goto('/login');
-	await page.getByRole('textbox', { name: '用户名' }).fill('admin');
-	await page.getByLabel('密码').fill('any password');
-	await page.getByRole('button', { name: '登录' }).click();
-	await expect(page.getByRole('heading', { name: '资料库', level: 1 })).toBeVisible();
+	await signIn(page);
 	await page.evaluate((n) => {
 		(globalThis as { __kikoeruMockLargeFolder?: number }).__kikoeruMockLargeFolder = n;
 	}, FILES);

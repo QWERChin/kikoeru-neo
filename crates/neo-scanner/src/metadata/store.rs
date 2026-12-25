@@ -4,17 +4,23 @@
 
 use std::{
     collections::HashSet,
+    future::Future,
     io::Write,
     path::{Path, PathBuf},
-    sync::Arc,
+    pin::Pin,
+    sync::{Arc, Mutex},
 };
 
+use futures_util::FutureExt;
+use image::{
+    DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits, codecs::jpeg::JpegEncoder,
+};
 use neo_db::{
     Db, Tx,
     metadata::{self as stored_meta, Fields},
 };
 use serde_json::{Map, Value};
-use tokio::sync::RwLock;
+use tokio::sync::{Notify, RwLock};
 
 use super::{MetadataError, MetadataProvider, MetadataSource, WorkMetadata};
 use crate::{Observer, Stage};
@@ -35,6 +41,47 @@ pub enum FetchOutcome {
     NoWork,
 }
 
+/// Maximum raw byte size of a downloaded cover image, matching `folder.rs`.
+pub const MAX_COVER_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum cover width or height in pixels, preventing decompression bombs.
+const MAX_COVER_SIDE: u32 = 16_384;
+/// Maximum uncompressed pixel buffer allowed while validating a cover.
+const MAX_COVER_DECODE_BYTES: u64 = 256 * 1024 * 1024;
+/// Quality used when normalizing non-JPEG downloaded covers to JPEG.
+const COVER_QUALITY: u8 = 90;
+
+/// Tracks in-flight cover/metadata store writers so graceful server shutdown
+/// can stop new writes and wait for active commits to settle before closing
+/// database pools or releasing `serve.lock`.
+#[derive(Debug, Default)]
+struct WriterGate {
+    state: Mutex<WriterState>,
+    idle: Notify,
+}
+
+#[derive(Debug, Default)]
+struct WriterState {
+    active: usize,
+    closed: bool,
+}
+
+struct WriteGuard {
+    gate: Arc<WriterGate>,
+}
+
+impl Drop for WriteGuard {
+    fn drop(&mut self) {
+        let idle = {
+            let mut state = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.active = state.active.saturating_sub(1);
+            state.active == 0
+        };
+        if idle {
+            self.gate.idle.notify_waiters();
+        }
+    }
+}
+
 /// Where covers go: the final directory and a temporary one on the same
 /// file system, for the rename.
 #[derive(Debug, Clone)]
@@ -51,20 +98,166 @@ pub struct CoverDirs {
     pub lock: Arc<RwLock<HashSet<i64>>>,
     /// Folder images that could not be read or decoded, so later scans in
     /// this process do not download them again.
-    pub folder_failures: Arc<std::sync::Mutex<HashSet<FailedImage>>>,
+    pub folder_failures: Arc<Mutex<HashSet<FailedImage>>>,
+    writers: Arc<WriterGate>,
 }
 
 /// A track ID and the size it had, so a replaced file gets another try.
 pub type FailedImage = (i64, Option<i64>);
 
 impl CoverDirs {
+    /// Maximum raw byte size of a cover image accepted by `store.rs`.
+    pub const MAX_COVER_BYTES: usize = MAX_COVER_BYTES;
+
+    /// Validates raw cover bytes for format, byte size, pixel dimensions, and
+    /// decode memory bounds, normalizing PNG/WebP to JPEG.
+    pub fn validate_cover_bytes(bytes: Vec<u8>) -> Result<Vec<u8>, String> {
+        validate_cover_bytes(bytes)
+    }
+
     pub fn new(covers: PathBuf, tmp: PathBuf) -> Self {
         Self {
             covers,
             tmp,
             lock: Arc::default(),
             folder_failures: Arc::default(),
+            writers: Arc::default(),
         }
+    }
+
+    fn is_closed(&self) -> bool {
+        self.writers
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .closed
+    }
+
+    fn try_begin_write(&self) -> Option<WriteGuard> {
+        let mut state = self.writers.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.closed {
+            return None;
+        }
+        state.active += 1;
+        Some(WriteGuard {
+            gate: Arc::clone(&self.writers),
+        })
+    }
+
+    /// Prevents new metadata or cover commits from starting. In-flight
+    /// commits continue until they settle; wait for them with
+    /// [`Self::wait_writers`].
+    pub fn close_writers(&self) {
+        let mut state = self.writers.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.closed = true;
+    }
+
+    /// Waits until every in-flight metadata or cover store writer has
+    /// finished committing or rolling back.
+    pub async fn wait_writers(&self) {
+        loop {
+            let notified = self.writers.idle.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let state = self.writers.state.lock().unwrap_or_else(|e| e.into_inner());
+                if state.active == 0 {
+                    return;
+                }
+            }
+            notified.await;
+        }
+    }
+
+    /// Closes admission for new cover/metadata commits and waits for all
+    /// in-flight writers to finish.
+    pub async fn close_and_wait_writers(&self) {
+        self.close_writers();
+        self.wait_writers().await;
+    }
+
+    /// Fetches and stores one work's metadata and cover, aborting cleanly
+    /// without writing anything if `cancel` resolves before the commit
+    /// critical section starts. Returns `Ok(None)` when cancelled.
+    ///
+    /// # Errors
+    /// A database error.
+    pub async fn fetch_and_store_until<F>(
+        &self,
+        db: &Db,
+        provider: &dyn MetadataProvider,
+        work_id: i64,
+        force: bool,
+        now: i64,
+        cancel: F,
+    ) -> Result<Option<FetchOutcome>, sqlx::Error>
+    where
+        F: Future<Output = ()>,
+    {
+        let mut cancel = std::pin::pin!(cancel);
+        fetch_and_store_inner(db, provider, self, work_id, force, now, cancel.as_mut()).await
+    }
+
+    /// Like [`fetch_missing_except`], but checks `cancel` cooperatively across
+    /// network fetches, backup waits, and lock acquisition without detaching
+    /// commits. Returns `Ok(None)` when cancelled.
+    ///
+    /// # Errors
+    /// A database error.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn fetch_missing_except_until<F>(
+        &self,
+        db: &Db,
+        provider: &dyn MetadataProvider,
+        root_id: &str,
+        observer: &dyn Observer,
+        now: impl Fn() -> i64,
+        tried: &mut HashSet<i64>,
+        cancel: F,
+    ) -> Result<Option<MetadataSummary>, sqlx::Error>
+    where
+        F: Future<Output = ()>,
+    {
+        let mut cancel = std::pin::pin!(cancel);
+        let works = tokio::select! {
+            biased;
+            () = cancel.as_mut() => return Ok(None),
+            works = stored_meta::works_without_metadata(db, root_id) => works?,
+        };
+        let works: Vec<i64> = works.into_iter().filter(|id| !tried.contains(id)).collect();
+        let mut summary = MetadataSummary::default();
+        let total = works.len() as u64;
+        for (done, work_id) in works.into_iter().enumerate() {
+            if observer.is_cancelled() || cancel.as_mut().now_or_never().is_some() {
+                return Ok(None);
+            }
+            observer.progress(Stage::Metadata, done as u64, total);
+            tried.insert(work_id);
+            let Some(outcome) =
+                fetch_and_store_inner(db, provider, self, work_id, false, now(), cancel.as_mut())
+                    .await?
+            else {
+                return Ok(None);
+            };
+            match outcome {
+                FetchOutcome::Updated | FetchOutcome::ManualKept => summary.fetched += 1,
+                FetchOutcome::NotFound => summary.not_found += 1,
+                FetchOutcome::NoWork => {}
+                FetchOutcome::Unavailable(e) => {
+                    tracing::warn!(work = work_id, error = %e, "metadata source unavailable; stopping");
+                    summary.unavailable = total - done as u64;
+                    break;
+                }
+                // Every other cover would meet the same data directory.
+                FetchOutcome::CoverNotStored(e) => {
+                    tracing::warn!(work = work_id, error = %e, "cannot store a cover; stopping");
+                    summary.unavailable = total - done as u64;
+                    break;
+                }
+            }
+        }
+        observer.progress(Stage::Metadata, total, total);
+        Ok(Some(summary))
     }
 
     /// Takes the lock that keeps cover replacement and an online backup
@@ -137,63 +330,103 @@ pub async fn fetch_and_store(
     force: bool,
     now: i64,
 ) -> Result<FetchOutcome, sqlx::Error> {
-    let Some(work) = stored_meta::sources(db, work_id).await? else {
-        return Ok(FetchOutcome::NoWork);
+    let mut never = std::pin::pin!(std::future::pending::<()>());
+    match fetch_and_store_inner(db, provider, dirs, work_id, force, now, never.as_mut()).await? {
+        Some(outcome) => Ok(outcome),
+        None => Ok(FetchOutcome::Unavailable(
+            "server is shutting down".to_owned(),
+        )),
+    }
+}
+
+async fn fetch_and_store_inner<F>(
+    db: &Db,
+    provider: &dyn MetadataProvider,
+    dirs: &CoverDirs,
+    work_id: i64,
+    force: bool,
+    now: i64,
+    mut cancel: Pin<&mut F>,
+) -> Result<Option<FetchOutcome>, sqlx::Error>
+where
+    F: Future<Output = ()>,
+{
+    if dirs.is_closed() {
+        return Ok(None);
+    }
+    let work = tokio::select! {
+        biased;
+        () = cancel.as_mut() => return Ok(None),
+        work = stored_meta::sources(db, work_id) => work?,
     };
-    let meta = match provider.fetch(&work.code).await {
+    let Some(work) = work else {
+        return Ok(Some(FetchOutcome::NoWork));
+    };
+    let fetched = tokio::select! {
+        biased;
+        () = cancel.as_mut() => return Ok(None),
+        fetched = provider.fetch(&work.code) => fetched,
+    };
+    let meta = match fetched {
         Ok(meta) => meta,
-        Err(MetadataError::NotFound) => return Ok(FetchOutcome::NotFound),
-        Err(MetadataError::Unavailable(e)) => return Ok(FetchOutcome::Unavailable(e)),
+        Err(MetadataError::NotFound) => return Ok(Some(FetchOutcome::NotFound)),
+        Err(MetadataError::Unavailable(e)) => return Ok(Some(FetchOutcome::Unavailable(e))),
     };
-    // The cover is downloaded before the transaction, so no network wait
-    // holds the write connection. Whether it may replace the current one is
-    // checked again inside the transaction.
+    // The cover is downloaded and validated before the transaction, so no
+    // network wait or image decoding holds the write connection. Whether it
+    // may replace the current one is checked again inside the transaction.
     let cover = if cover_allowed(&work.cover_src, force) {
-        match download_cover(provider, &work.code, &meta).await {
-            Ok(cover) => cover,
+        match download_cover(provider, &work.code, &meta, cancel.as_mut()).await {
+            CoverDownload::Cancelled => return Ok(None),
+            CoverDownload::Ok(cover) => cover,
             // An outage leaves the whole work for later, so the scan stops
             // here and the next one fetches metadata and cover together.
-            Err(e) => return Ok(FetchOutcome::Unavailable(format!("cover: {e}"))),
+            CoverDownload::Unavailable(e) => {
+                return Ok(Some(FetchOutcome::Unavailable(format!("cover: {e}"))));
+            }
         }
     } else {
         None
     };
+    if cancel.as_mut().now_or_never().is_some() {
+        return Ok(None);
+    }
     // Storing the metadata without the cover would take the work out of
     // the set scans fetch, and nothing would bring the cover back.
     let cover_tmp = match cover {
         Some((bytes, source)) => match write_tmp(dirs, work_id, &bytes) {
             Ok(path) => Some((TmpCover(path), source)),
-            Err(e) => return Ok(FetchOutcome::CoverNotStored(e.to_string())),
+            Err(e) => return Ok(Some(FetchOutcome::CoverNotStored(e.to_string()))),
         },
         None => None,
     };
     // Taken before the write transaction, so a backup holding it never
-    // keeps the database locked, and outside the task below, so a caller
-    // cancelled while a backup runs writes nothing.
+    // keeps the database locked, and before starting the tracked commit
+    // section so cancelling while a backup runs writes nothing.
+    if dirs.is_closed() {
+        return Ok(None);
+    }
     let backup_lock = match &cover_tmp {
-        Some(_) => Some(dirs.lock_across_processes().await?),
+        Some(_) => {
+            let lock = tokio::select! {
+                biased;
+                () = cancel.as_mut() => return Ok(None),
+                lock = dirs.lock_across_processes() => lock?,
+            };
+            Some(lock)
+        }
         None => None,
     };
-    // Storing runs on its own task: once the cover is renamed into place
-    // the transaction must commit too, or the new file would sit behind the
-    // old cover_version and stale thumbnails. A cancelled caller drops only
-    // its wait, not the task.
-    let db = db.clone();
-    let dirs = dirs.clone();
-    let stored = tokio::spawn(async move {
-        let tmp = cover_tmp
-            .as_ref()
-            .map(|(t, source)| (t.0.as_path(), *source));
-        let result = store(&db, &dirs, work_id, &meta, tmp, force, now).await;
-        drop(backup_lock);
-        result
-    });
-    match stored.await {
-        Ok(result) => result,
-        Err(e) => Err(sqlx::Error::Protocol(format!(
-            "storing metadata panicked: {e}"
-        ))),
-    }
+    let Some(_write_guard) = dirs.try_begin_write() else {
+        return Ok(None);
+    };
+    let tmp = cover_tmp
+        .as_ref()
+        .map(|(t, source)| (t.0.as_path(), *source));
+    let result = store(db, dirs, work_id, &meta, tmp, force, now, cancel).await;
+    drop(backup_lock);
+    drop(cover_tmp);
+    result
 }
 
 /// A folder cover only stands in until a source has one, so it is not
@@ -202,37 +435,149 @@ fn cover_allowed(cover_src: &str, force: bool) -> bool {
     force || matches!(cover_src, "none" | "dlsite" | "asmr_one" | "folder")
 }
 
+enum CoverDownload {
+    Cancelled,
+    Ok(Option<(Vec<u8>, MetadataSource)>),
+    Unavailable(String),
+}
+
+/// Validates downloaded cover bytes before writing them into `covers/{id}.jpg`.
+/// Accepts JPEG, PNG, and WebP within byte-size, pixel-dimension, and decode
+/// allocation limits. Valid JPEGs are returned verbatim; valid PNG/WebP images
+/// are normalized to JPEG to match `Content-Type: image/jpeg` with `nosniff`.
+pub fn validate_cover_bytes(bytes: Vec<u8>) -> Result<Vec<u8>, String> {
+    if bytes.is_empty() {
+        return Err("cover image is empty".to_owned());
+    }
+    if bytes.len() > MAX_COVER_BYTES {
+        return Err(format!(
+            "cover image exceeds {} bytes ({} bytes)",
+            MAX_COVER_BYTES,
+            bytes.len()
+        ));
+    }
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_COVER_SIDE);
+    limits.max_image_height = Some(MAX_COVER_SIDE);
+    limits.max_alloc = Some(MAX_COVER_DECODE_BYTES);
+    let mut budget = limits.clone();
+    let mut reader = ImageReader::new(std::io::Cursor::new(&bytes))
+        .with_guessed_format()
+        .map_err(|e| format!("cannot inspect cover format: {e}"))?;
+    let format = match reader.format() {
+        Some(fmt @ (ImageFormat::Jpeg | ImageFormat::Png | ImageFormat::WebP)) => fmt,
+        Some(other) => return Err(format!("unsupported cover image format: {other:?}")),
+        None => return Err("unrecognized cover image format".to_owned()),
+    };
+    reader.limits(limits);
+    let mut decoder = reader
+        .into_decoder()
+        .map_err(|e| format!("invalid cover image header: {e}"))?;
+    let (width, height) = decoder.dimensions();
+    if width == 0 || height == 0 || width > MAX_COVER_SIDE || height > MAX_COVER_SIDE {
+        return Err(format!(
+            "cover dimensions {width}x{height} exceed limit {MAX_COVER_SIDE}x{MAX_COVER_SIDE}"
+        ));
+    }
+    budget
+        .reserve(decoder.total_bytes())
+        .map_err(|e| format!("cover image exceeds decode memory limit: {e}"))?;
+    let orientation = decoder
+        .orientation()
+        .map_err(|e| format!("cannot read cover orientation: {e}"))?;
+    let mut decoded = DynamicImage::from_decoder(decoder)
+        .map_err(|e| format!("corrupt or undecodable cover image: {e}"))?;
+    if format == ImageFormat::Jpeg {
+        return Ok(bytes);
+    }
+    decoded.apply_orientation(orientation);
+    let mut out = Vec::new();
+    JpegEncoder::new_with_quality(&mut out, COVER_QUALITY)
+        .encode_image(&decoded.to_rgb8())
+        .map_err(|e| format!("cannot encode cover as JPEG: {e}"))?;
+    Ok(out)
+}
+
+async fn validate_cover_async<F>(
+    bytes: Vec<u8>,
+    mut cancel: Pin<&mut F>,
+) -> Option<Result<Vec<u8>, String>>
+where
+    F: Future<Output = ()>,
+{
+    let task = tokio::task::spawn_blocking(move || validate_cover_bytes(bytes));
+    tokio::select! {
+        biased;
+        () = cancel.as_mut() => None,
+        res = task => Some(match res {
+            Ok(inner) => inner,
+            Err(e) => Err(format!("cover validation panicked: {e}")),
+        }),
+    }
+}
+
 /// The cover the metadata points at, or, when that is missing or cannot be
 /// downloaded, a cover from the fallback source (book/src/scanning.md,
 /// "备用来源"). `None` when neither has one; an error when the work should
 /// wait for a source that is down.
-async fn download_cover(
+async fn download_cover<F>(
     provider: &dyn MetadataProvider,
     code: &str,
     meta: &WorkMetadata,
-) -> Result<Option<(Vec<u8>, MetadataSource)>, String> {
+    mut cancel: Pin<&mut F>,
+) -> CoverDownload
+where
+    F: Future<Output = ()>,
+{
     let first = match &meta.cover_url {
-        Some(url) => match provider.cover(url).await {
-            Ok(bytes) => return Ok(Some((bytes, meta.source))),
-            Err(e) => Some(e),
-        },
+        Some(url) => {
+            let fetched = tokio::select! {
+                biased;
+                () = cancel.as_mut() => return CoverDownload::Cancelled,
+                fetched = provider.cover(url) => fetched,
+            };
+            match fetched {
+                Ok(bytes) => match validate_cover_async(bytes, cancel.as_mut()).await {
+                    None => return CoverDownload::Cancelled,
+                    Some(Ok(valid)) => return CoverDownload::Ok(Some((valid, meta.source))),
+                    Some(Err(reason)) => {
+                        tracing::warn!(code, error = %reason, "rejecting invalid downloaded cover");
+                        Some(MetadataError::NotFound)
+                    }
+                },
+                Err(e) => Some(e),
+            }
+        }
         None => None,
     };
     // Only DLsite covers fall back; a fallback cover has nowhere else to go.
     if meta.source == MetadataSource::Dlsite {
-        match provider.fallback_cover(code).await {
-            Ok(Some(bytes)) => return Ok(Some((bytes, MetadataSource::AsmrOne))),
+        let fallback = tokio::select! {
+            biased;
+            () = cancel.as_mut() => return CoverDownload::Cancelled,
+            fallback = provider.fallback_cover(code) => fallback,
+        };
+        match fallback {
+            Ok(Some(bytes)) => match validate_cover_async(bytes, cancel.as_mut()).await {
+                None => return CoverDownload::Cancelled,
+                Some(Ok(valid)) => {
+                    return CoverDownload::Ok(Some((valid, MetadataSource::AsmrOne)));
+                }
+                Some(Err(reason)) => {
+                    tracing::warn!(code, error = %reason, "rejecting invalid fallback cover");
+                }
+            },
             Ok(None) => {}
-            Err(e) => return Err(e.to_string()),
+            Err(e) => return CoverDownload::Unavailable(e.to_string()),
         }
     }
     match first {
-        Some(MetadataError::Unavailable(e)) => Err(e),
+        Some(MetadataError::Unavailable(e)) => CoverDownload::Unavailable(e),
         Some(MetadataError::NotFound) => {
             tracing::warn!(code, "the cover is gone; storing the rest");
-            Ok(None)
+            CoverDownload::Ok(None)
         }
-        None => Ok(None),
+        None => CoverDownload::Ok(None),
     }
 }
 
@@ -432,7 +777,52 @@ pub async fn recover_cover_swaps(db: &Db, dirs: &CoverDirs) -> std::io::Result<u
     Ok(settled)
 }
 
-async fn store(
+/// Guard for an in-flight cover swap paired with the `unsettled` write guard.
+/// If the future is dropped before `finish()`, `roll_back()`, or
+/// `defer_recovery()`, `Drop` marks the work unsettled while the write lock is
+/// still held and keeps the journal for startup recovery.
+struct PendingSwap<'a> {
+    swap: Option<CoverSwap>,
+    unsettled: &'a mut HashSet<i64>,
+}
+
+impl<'a> PendingSwap<'a> {
+    fn new(swap: CoverSwap, unsettled: &'a mut HashSet<i64>) -> Self {
+        Self {
+            swap: Some(swap),
+            unsettled,
+        }
+    }
+
+    fn roll_back(mut self) {
+        if let Some(swap) = self.swap.take() {
+            swap.roll_back(self.unsettled);
+        }
+    }
+
+    fn defer_recovery(mut self) {
+        if let Some(swap) = self.swap.take() {
+            swap.defer_recovery(self.unsettled);
+        }
+    }
+
+    fn finish(mut self) {
+        if let Some(swap) = self.swap.take() {
+            swap.finish();
+        }
+    }
+}
+
+impl Drop for PendingSwap<'_> {
+    fn drop(&mut self) {
+        if let Some(swap) = self.swap.take() {
+            swap.defer_recovery(self.unsettled);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn store<F>(
     db: &Db,
     dirs: &CoverDirs,
     work_id: i64,
@@ -440,18 +830,38 @@ async fn store(
     cover_tmp: Option<(&Path, MetadataSource)>,
     force: bool,
     now: i64,
-) -> Result<FetchOutcome, sqlx::Error> {
-    let mut tx = db.begin().await?;
-    let Some(work) = stored_meta::stored(&mut tx, work_id).await? else {
-        return Ok(FetchOutcome::NoWork);
+    mut cancel: Pin<&mut F>,
+) -> Result<Option<FetchOutcome>, sqlx::Error>
+where
+    F: Future<Output = ()>,
+{
+    let mut tx = tokio::select! {
+        biased;
+        () = cancel.as_mut() => return Ok(None),
+        tx = db.begin() => tx?,
+    };
+    let work = tokio::select! {
+        biased;
+        () = cancel.as_mut() => return Ok(None),
+        work = stored_meta::stored(&mut tx, work_id) => work?,
+    };
+    let Some(work) = work else {
+        return Ok(Some(FetchOutcome::NoWork));
     };
     // Recovery may discard the first cover, so metadata must stay retryable
     // even when this fetch did not download a replacement.
-    let mut unsettled = dirs.lock.write().await;
+    let mut unsettled = tokio::select! {
+        biased;
+        () = cancel.as_mut() => return Ok(None),
+        guard = dirs.lock.write() => guard,
+    };
+    if cancel.as_mut().now_or_never().is_some() {
+        return Ok(None);
+    }
     if unsettled.contains(&work_id) {
-        return Ok(FetchOutcome::CoverNotStored(
+        return Ok(Some(FetchOutcome::CoverNotStored(
             "a previous cover swap is awaiting recovery".to_owned(),
-        ));
+        )));
     }
     let write_metadata = force || work.metadata_src != "manual";
     if write_metadata {
@@ -469,23 +879,23 @@ async fn store(
         match publish_cover(&mut tx, dirs, &mut unsettled, work_id, cover, now).await? {
             Published::Swap(published) => swap = Some(published),
             // Dropping the transaction writes nothing, for the reason above.
-            Published::Failed(e) => return Ok(FetchOutcome::CoverNotStored(e.to_string())),
+            Published::Failed(e) => return Ok(Some(FetchOutcome::CoverNotStored(e.to_string()))),
         }
     }
     if let Err(e) = tx.commit().await {
         if let Some(swap) = swap {
-            swap.defer_recovery(&mut unsettled);
+            swap.defer_recovery();
         }
         return Err(e);
     }
     if let Some(swap) = swap {
         swap.finish();
     }
-    Ok(if write_metadata {
+    Ok(Some(if write_metadata {
         FetchOutcome::Updated
     } else {
         FetchOutcome::ManualKept
-    })
+    }))
 }
 
 struct NewCover<'a> {
@@ -494,8 +904,8 @@ struct NewCover<'a> {
     version: i64,
 }
 
-enum Published {
-    Swap(CoverSwap),
+enum Published<'a> {
+    Swap(PendingSwap<'a>),
     /// The covers directory refused the rename. Nothing changed.
     Failed(std::io::Error),
 }
@@ -503,23 +913,24 @@ enum Published {
 /// Renames the new cover into place and records it in `tx`. The caller
 /// commits, then finishes or defers recovery of the returned swap while it still
 /// holds `unsettled`.
-async fn publish_cover(
+async fn publish_cover<'a>(
     tx: &mut Tx<'_>,
     dirs: &CoverDirs,
-    unsettled: &mut HashSet<i64>,
+    unsettled: &'a mut HashSet<i64>,
     work_id: i64,
     cover: NewCover<'_>,
     now: i64,
-) -> Result<Published, sqlx::Error> {
+) -> Result<Published<'a>, sqlx::Error> {
     match CoverSwap::publish(cover.tmp, dirs, work_id, cover.version, unsettled) {
         Ok(published) => {
+            let pending = PendingSwap::new(published, unsettled);
             // A new version gives the thumbnail and cover URLs a new cache
             // key.
             if let Err(e) = stored_meta::bump_cover(tx, work_id, cover.source, now).await {
-                published.roll_back(unsettled);
+                pending.roll_back();
                 return Err(e);
             }
-            Ok(Published::Swap(published))
+            Ok(Published::Swap(pending))
         }
         Err(e) => Ok(Published::Failed(e)),
     }
@@ -538,65 +949,61 @@ pub async fn store_folder_cover(
     jpeg: &[u8],
     now: i64,
 ) -> Result<bool, FolderCoverError> {
-    let tmp = TmpCover(write_tmp(dirs, work_id, jpeg).map_err(FolderCoverError::Io)?);
-    let backup_lock = dirs
+    if dirs.is_closed() {
+        return Ok(false);
+    }
+    let raw = jpeg.to_vec();
+    let validated = tokio::task::spawn_blocking(move || validate_cover_bytes(raw))
+        .await
+        .map_err(|e| FolderCoverError::Io(std::io::Error::other(e)))?
+        .map_err(|reason| {
+            FolderCoverError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, reason))
+        })?;
+    let tmp = TmpCover(write_tmp(dirs, work_id, &validated).map_err(FolderCoverError::Io)?);
+    let _backup_lock = dirs
         .lock_across_processes()
         .await
         .map_err(FolderCoverError::Io)?;
-    // On its own task for the reason fetch_and_store gives.
-    let db = db.clone();
-    let dirs = dirs.clone();
-    let stored = tokio::spawn(async move {
-        let result = async {
-            let mut tx = db.begin().await.map_err(FolderCoverError::Db)?;
-            let Some(work) = stored_meta::stored(&mut tx, work_id)
-                .await
-                .map_err(FolderCoverError::Db)?
-            else {
-                return Ok(false);
-            };
-            if work.cover_src != "none" {
-                return Ok(false);
-            }
-            let mut unsettled = dirs.lock.write().await;
-            if unsettled.contains(&work_id) {
-                tracing::warn!(
-                    work = work_id,
-                    "a cover swap is unsettled; skipping the new cover"
-                );
-                return Ok(false);
-            }
-            let cover = NewCover {
-                tmp: &tmp.0,
-                source: "folder",
-                version: work.cover_version + 1,
-            };
-            let swap = match publish_cover(&mut tx, &dirs, &mut unsettled, work_id, cover, now)
-                .await
-                .map_err(FolderCoverError::Db)?
-            {
-                Published::Swap(swap) => swap,
-                // Every other folder cover would fail the same way.
-                Published::Failed(e) => return Err(FolderCoverError::Io(e)),
-            };
-            if let Err(e) = tx.commit().await {
-                swap.defer_recovery(&mut unsettled);
-                return Err(FolderCoverError::Db(e));
-            }
-            swap.finish();
-            Ok(true)
-        }
-        .await;
-        drop(backup_lock);
-        drop(tmp);
-        result
-    });
-    match stored.await {
-        Ok(result) => result,
-        Err(e) => Err(FolderCoverError::Db(sqlx::Error::Protocol(format!(
-            "storing a folder cover panicked: {e}"
-        )))),
+    let Some(_write_guard) = dirs.try_begin_write() else {
+        return Ok(false);
+    };
+    let mut tx = db.begin().await.map_err(FolderCoverError::Db)?;
+    let Some(work) = stored_meta::stored(&mut tx, work_id)
+        .await
+        .map_err(FolderCoverError::Db)?
+    else {
+        return Ok(false);
+    };
+    if work.cover_src != "none" {
+        return Ok(false);
     }
+    let mut unsettled = dirs.lock.write().await;
+    if unsettled.contains(&work_id) {
+        tracing::warn!(
+            work = work_id,
+            "a cover swap is unsettled; skipping the new cover"
+        );
+        return Ok(false);
+    }
+    let cover = NewCover {
+        tmp: &tmp.0,
+        source: "folder",
+        version: work.cover_version + 1,
+    };
+    let swap = match publish_cover(&mut tx, dirs, &mut unsettled, work_id, cover, now)
+        .await
+        .map_err(FolderCoverError::Db)?
+    {
+        Published::Swap(swap) => swap,
+        // Every other folder cover would fail the same way.
+        Published::Failed(e) => return Err(FolderCoverError::Io(e)),
+    };
+    if let Err(e) = tx.commit().await {
+        swap.defer_recovery();
+        return Err(FolderCoverError::Db(e));
+    }
+    swap.finish();
+    Ok(true)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -690,38 +1097,18 @@ pub async fn fetch_missing_except(
     now: impl Fn() -> i64,
     tried: &mut HashSet<i64>,
 ) -> Result<MetadataSummary, sqlx::Error> {
-    let works: Vec<i64> = stored_meta::works_without_metadata(db, root_id)
+    Ok(dirs
+        .fetch_missing_except_until(
+            db,
+            provider,
+            root_id,
+            observer,
+            now,
+            tried,
+            std::future::pending::<()>(),
+        )
         .await?
-        .into_iter()
-        .filter(|id| !tried.contains(id))
-        .collect();
-    let mut summary = MetadataSummary::default();
-    let total = works.len() as u64;
-    for (done, work_id) in works.into_iter().enumerate() {
-        if observer.is_cancelled() {
-            break;
-        }
-        observer.progress(Stage::Metadata, done as u64, total);
-        tried.insert(work_id);
-        match fetch_and_store(db, provider, dirs, work_id, false, now()).await? {
-            FetchOutcome::Updated | FetchOutcome::ManualKept => summary.fetched += 1,
-            FetchOutcome::NotFound => summary.not_found += 1,
-            FetchOutcome::NoWork => {}
-            FetchOutcome::Unavailable(e) => {
-                tracing::warn!(work = work_id, error = %e, "metadata source unavailable; stopping");
-                summary.unavailable = total - done as u64;
-                break;
-            }
-            // Every other cover would meet the same data directory.
-            FetchOutcome::CoverNotStored(e) => {
-                tracing::warn!(work = work_id, error = %e, "cannot store a cover; stopping");
-                summary.unavailable = total - done as u64;
-                break;
-            }
-        }
-    }
-    observer.progress(Stage::Metadata, total, total);
-    Ok(summary)
+        .unwrap_or_default())
 }
 
 #[cfg(test)]

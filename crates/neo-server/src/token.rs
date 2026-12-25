@@ -57,6 +57,17 @@ pub struct Issued {
 pub struct Tokens {
     encoding: EncodingKey,
     decoding: DecodingKey,
+    api_validation: Validation,
+    media_validation: Validation,
+}
+
+fn build_validation(aud: Audience) -> Validation {
+    // Only HS256 is accepted, whatever the token header claims.
+    let mut validation = Validation::new(Algorithm::HS256);
+    validation.set_audience(&[aud.as_str()]);
+    validation.set_required_spec_claims(&["exp", "aud", "sub"]);
+    validation.leeway = 0;
+    validation
 }
 
 /// A random starting `token_version` for a new user, so that a token for a
@@ -79,6 +90,8 @@ impl Tokens {
         Self {
             encoding: EncodingKey::from_secret(secret),
             decoding: DecodingKey::from_secret(secret),
+            api_validation: build_validation(Audience::Api),
+            media_validation: build_validation(Audience::Media),
         }
     }
 
@@ -89,7 +102,7 @@ impl Tokens {
         aud: Audience,
         now: u64,
     ) -> jsonwebtoken::errors::Result<Issued> {
-        let exp = now + aud.ttl().as_secs();
+        let exp = now.saturating_add(aud.ttl().as_secs());
         let claims = Claims {
             sub: user_id.to_string(),
             ver: token_version,
@@ -100,19 +113,18 @@ impl Tokens {
         let token = jsonwebtoken::encode(&Header::new(Algorithm::HS256), &claims, &self.encoding)?;
         Ok(Issued {
             token,
-            expires_at_ms: i64::try_from(exp).unwrap_or(i64::MAX / 1000) * 1000,
+            expires_at_ms: i64::try_from(exp).unwrap_or(i64::MAX).saturating_mul(1000),
         })
     }
 
     /// Checks signature, algorithm, audience and expiry. The caller still has
     /// to compare `token_version` with the database.
     pub fn verify(&self, token: &str, aud: Audience) -> Option<Verified> {
-        // Only HS256 is accepted, whatever the token header claims.
-        let mut validation = Validation::new(Algorithm::HS256);
-        validation.set_audience(&[aud.as_str()]);
-        validation.set_required_spec_claims(&["exp", "aud", "sub"]);
-        validation.leeway = 0;
-        let data = jsonwebtoken::decode::<Claims>(token, &self.decoding, &validation).ok()?;
+        let validation = match aud {
+            Audience::Api => &self.api_validation,
+            Audience::Media => &self.media_validation,
+        };
+        let data = jsonwebtoken::decode::<Claims>(token, &self.decoding, validation).ok()?;
         Some(Verified {
             user_id: data.claims.sub.parse().ok()?,
             token_version: data.claims.ver,

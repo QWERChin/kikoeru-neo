@@ -4,14 +4,13 @@
 
 use std::time::Duration;
 
-use reqwest::{Client, ClientBuilder, StatusCode};
-use tokio::{sync::Mutex, time::Instant};
+use reqwest::{ClientBuilder, StatusCode};
 use url::Url;
 
 use super::{
     MetadataError,
-    asmr_one::{retry_after, work_number},
-    proxy::{self, ProxyChoice, SharedClient},
+    asmr_one::work_number,
+    proxy::{self, MAX_METADATA_BYTES, PacedClient, ProxyChoice, StatusAction, client_builder},
 };
 
 #[derive(Debug, Clone)]
@@ -45,19 +44,21 @@ impl Default for HvdbConfig {
 }
 
 pub struct HvdbProvider {
-    client: SharedClient,
+    client: PacedClient,
     config: HvdbConfig,
-    last: Mutex<Option<Instant>>,
 }
 
 impl HvdbProvider {
     pub fn new(config: HvdbConfig) -> Result<Self, MetadataError> {
-        let client = proxy::build(builder(&config), &config.proxy)?;
-        Ok(Self {
-            client: SharedClient::new(client),
-            config,
-            last: Mutex::new(None),
-        })
+        let client = PacedClient::new(
+            proxy::build(builder(&config), &config.proxy)?,
+            config.spacing,
+            config.retries,
+            config.backoff,
+            Some(config.wait_budget),
+            "an hvdb",
+        );
+        Ok(Self { client, config })
     }
 
     /// Sends later requests through `proxy`, as
@@ -84,77 +85,26 @@ impl HvdbProvider {
         parse_page(&String::from_utf8_lossy(&body), number).ok_or(MetadataError::NotFound)
     }
 
-    async fn pace(&self) {
-        let mut last = self.last.lock().await;
-        if let Some(at) = *last {
-            tokio::time::sleep_until(at + self.config.spacing).await;
-        }
-        *last = Some(Instant::now());
-    }
-
-    /// GET with spacing, retries and Retry-After. hvdb answers 500 for a
-    /// code it does not know, so 500 is a definite answer, not an outage.
+    /// hvdb answers 500 for an unknown code, so 500 is a definite NotFound.
     async fn get(&self, url: Url) -> Result<Vec<u8>, MetadataError> {
-        let mut delay = self.config.backoff;
-        let mut budget = self.config.wait_budget;
-        let mut attempt = 0;
-        loop {
-            self.pace().await;
-            let mut wait = None;
-            let error = match self.client.get().get(url.clone()).send().await {
-                Ok(response) if response.status().is_success() => match response.bytes().await {
-                    Ok(body) => return Ok(body.to_vec()),
-                    Err(e) => format!("{url}: {e}"),
+        self.client
+            .get_bytes(
+                url,
+                MAX_METADATA_BYTES,
+                |req| req,
+                |_, resp| match resp.status() {
+                    StatusCode::NOT_FOUND | StatusCode::INTERNAL_SERVER_ERROR => {
+                        StatusAction::NotFound
+                    }
+                    s if s.is_redirection() => StatusAction::NotFound,
+                    StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE => {
+                        StatusAction::RetryAfter
+                    }
+                    StatusCode::BAD_GATEWAY | StatusCode::GATEWAY_TIMEOUT => StatusAction::Retry,
+                    _ => StatusAction::Fail,
                 },
-                // No page lives behind a redirect.
-                Ok(response)
-                    if matches!(
-                        response.status(),
-                        StatusCode::NOT_FOUND | StatusCode::INTERNAL_SERVER_ERROR
-                    ) || response.status().is_redirection() =>
-                {
-                    return Err(MetadataError::NotFound);
-                }
-                Ok(response)
-                    if matches!(
-                        response.status(),
-                        StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
-                    ) =>
-                {
-                    wait = retry_after(response.headers());
-                    format!("{url}: HTTP {}", response.status())
-                }
-                Ok(response)
-                    if matches!(
-                        response.status(),
-                        StatusCode::BAD_GATEWAY | StatusCode::GATEWAY_TIMEOUT
-                    ) =>
-                {
-                    format!("{url}: HTTP {}", response.status())
-                }
-                Ok(response) => {
-                    return Err(MetadataError::Unavailable(format!(
-                        "{url}: HTTP {}",
-                        response.status()
-                    )));
-                }
-                Err(e) => format!("{url}: {e}"),
-            };
-            if attempt >= self.config.retries {
-                return Err(MetadataError::Unavailable(error));
-            }
-            attempt += 1;
-            let pause = wait.unwrap_or(delay);
-            if pause > budget {
-                return Err(MetadataError::Unavailable(format!(
-                    "{error}, and asked to wait {pause:?}"
-                )));
-            }
-            budget -= pause;
-            tracing::debug!(%error, attempt, "retrying an hvdb request");
-            tokio::time::sleep(pause).await;
-            delay *= 2;
-        }
+            )
+            .await
     }
 }
 
@@ -164,10 +114,7 @@ const VOICE_ACTOR_LINK: &str = "/Dashboard/CVWorks/";
 /// The page is asked for at its final address, so no request skips the
 /// spacing by being a redirect hop, and none can leave hvdb.
 fn builder(config: &HvdbConfig) -> ClientBuilder {
-    Client::builder()
-        .timeout(config.timeout)
-        .redirect(reqwest::redirect::Policy::none())
-        .user_agent(concat!("kikoeru-neo/", env!("CARGO_PKG_VERSION")))
+    client_builder(config.timeout, reqwest::redirect::Policy::none())
 }
 
 /// The voice actor names on a work page, or `None` when the page is not

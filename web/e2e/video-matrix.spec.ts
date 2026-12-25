@@ -6,6 +6,7 @@ import type { WorkDetail } from '../src/lib/api/types';
 import { dropTranscodeCache, login, waitForTask, workByCode } from './api';
 import { ADMIN, PLAYBACK_BASE_URL, PLAYBACK_DATA_ENV, playbackUser, setupEnv } from './env';
 import { openlist } from './fake-openlist';
+import { openFolder, signIn as signInAs } from './helpers';
 import { CLOUD_WORK, MATRIX_WORK, VIDEO_KINDS, VIDEO_KIND_SECONDS } from './media-library';
 
 // The M6 completion conditions in the browser: every kind on the video
@@ -20,21 +21,9 @@ test.use({ baseURL: PLAYBACK_BASE_URL });
 
 const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
-async function signIn(page: Page, testInfo: TestInfo) {
-	const { name, password } = playbackUser(testInfo.project.name);
-	await page.goto('/login');
-	await page.getByRole('textbox', { name: '用户名' }).fill(name);
-	await page.getByLabel('密码').fill(password);
-	await page.getByRole('button', { name: '登录' }).click();
-	await expect(page.getByRole('heading', { name: '资料库', level: 1 })).toBeVisible();
-}
+const signIn = (page: Page, testInfo: TestInfo) => signInAs(page, playbackUser(testInfo.project.name));
 
 const trackList = (page: Page) => page.getByRole('list', { name: '曲目' });
-
-async function openFolder(page: Page, name: string) {
-	const folder = trackList(page).getByRole('button', { name: new RegExp(`^${escape(name)}`) });
-	if ((await folder.getAttribute('aria-expanded')) === 'false') await folder.click();
-}
 
 /** Plays a track from the work's detail page and opens the player page. */
 async function playFromDetail(page: Page, path: string) {

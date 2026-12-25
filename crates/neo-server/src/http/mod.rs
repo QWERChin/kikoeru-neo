@@ -55,36 +55,46 @@ pub use limiter::LoginLimiter;
 pub use metadata::rebuild_metadata_task;
 pub use playback::{Media, probe_job, probe_spec, rebuild_task};
 
-/// Queues a background ffprobe for a track a scan found new or changed.
+/// Queues background ffprobes for a batch of tracks a scan found new or changed.
 ///
 /// The dedupe key includes the source version, size and mtime. A probe still running
 /// for the previous version of the file would have its result rejected, so
 /// the new version needs its own task rather than being folded into that one.
 pub fn probe_queue(state: &AppState) -> crate::scan::ProbeQueue {
     let state = state.clone();
-    Arc::new(move |id: i64| {
+    Arc::new(move |ids: Vec<i64>| {
         let state = state.clone();
         async move {
-            let version = neo_db::media::track_version(state.db(), id).await;
-            let mut spec = probe_spec(id);
-            match version {
-                Ok(Some((source_version, size, mtime))) => {
-                    let size = size.unwrap_or(-1);
-                    let mtime = mtime.unwrap_or(-1);
-                    spec.dedupe_key = Some(format!("probe:{id}:{source_version}:{size}:{mtime}"));
-                }
-                Ok(None) => return,
+            if ids.is_empty() {
+                return;
+            }
+            let versions = match neo_db::media::track_versions(state.db(), &ids).await {
+                Ok(rows) => rows,
                 Err(error) => {
-                    tracing::warn!(track = id, %error, "cannot queue a probe");
+                    tracing::warn!(count = ids.len(), %error, "cannot queue probes");
                     return;
                 }
+            };
+            let by_id: std::collections::HashMap<i64, (i64, Option<i64>, Option<i64>)> = versions
+                .into_iter()
+                .map(|(id, sv, size, mtime)| (id, (sv, size, mtime)))
+                .collect();
+            let mut batch = Vec::with_capacity(by_id.len());
+            for id in ids {
+                let Some(&(source_version, size, mtime)) = by_id.get(&id) else {
+                    continue;
+                };
+                let mut spec = probe_spec(id);
+                let size = size.unwrap_or(-1);
+                let mtime = mtime.unwrap_or(-1);
+                spec.dedupe_key = Some(format!("probe:{id}:{source_version}:{size}:{mtime}"));
+                batch.push((spec, probe_job(state.clone(), id)));
             }
-            let submitted = state
-                .scheduler()
-                .submit(spec, probe_job(state.clone(), id))
-                .await;
-            if let Err(error) = submitted {
-                tracing::warn!(track = id, %error, "cannot queue a probe");
+            if batch.is_empty() {
+                return;
+            }
+            if let Err(error) = state.scheduler().submit_batch(batch).await {
+                tracing::warn!(%error, "cannot queue probes");
             }
         }
         .boxed()

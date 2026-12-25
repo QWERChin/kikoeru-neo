@@ -444,16 +444,31 @@ impl Client {
     /// URL normalization could fold `%2e` or `a\..` away, and must decode
     /// to UTF-8: a name changed on the way would address another file.
     fn href_target(&self, path: &str, request: &Url, href: &str) -> Result<Vec<String>, Error> {
-        let raw = if href.starts_with('/') {
+        if href.bytes().any(|b| b.is_ascii_control()) {
+            return Err(Error::protocol(path, "an unreadable href"));
+        }
+        let raw = if href.starts_with('/') && !href.starts_with("//") {
             href
         } else {
             let url = Url::parse(href).map_err(|_| Error::protocol(path, "an unreadable href"))?;
             if url.origin() != request.origin() {
                 return Err(Error::protocol(path, "an href on another origin"));
             }
-            let after_scheme = href.split_once("://").map_or("", |(_, rest)| rest);
-            after_scheme.find('/').map_or("/", |i| &after_scheme[i..])
+            let Some((_, after_scheme)) = href.split_once("://") else {
+                return Err(Error::protocol(path, "an unreadable href"));
+            };
+            // RFC 3986 ends the authority at `/`, `?` or `#`; also stop at `\`
+            // so backslash-prefixed paths cannot hide before a later `/`.
+            match after_scheme.find(['/', '?', '#', '\\']) {
+                Some(i) => &after_scheme[i..],
+                None => "/",
+            }
         };
+        if href.contains('\\') {
+            return Err(Error::InvalidPath {
+                path: format!("{path}: {href:?}"),
+            });
+        }
         let raw = raw.split(['?', '#']).next().unwrap_or_default();
         raw.split('/')
             .filter(|segment| !segment.is_empty())

@@ -1,7 +1,6 @@
-import { mkdirSync } from 'node:fs';
-import { join } from 'node:path';
 import { expect, test, type Page, type TestInfo } from '@playwright/test';
 import type { ImportDiscovered, ImportPreview, ImportResult, RootStatus } from '../src/lib/api/types';
+import { mockRequests, shotter } from './helpers';
 import { commandCalls, stubShell, type Reply } from './shell-stub';
 
 // The settings page's "从 kikoeru-express 导入" on a local desktop page, with
@@ -89,20 +88,9 @@ async function openImport(page: Page, testInfo: TestInfo, replies: Record<string
 	return section;
 }
 
-const rootsRequests = (page: Page) =>
-	page.evaluate(
-		() =>
-			(globalThis as { __kikoeruMockRequests?: Record<string, number> }).__kikoeruMockRequests?.[
-				'GET /admin/roots'
-			] ?? 0
-	);
+const rootsRequests = (page: Page) => mockRequests(page, 'GET /admin/roots');
 
-async function shot(page: Page, testInfo: TestInfo, name: string) {
-	const dir = process.env.KIKOERU_MOCK_SCREENSHOTS;
-	if (!dir) return;
-	mkdirSync(dir, { recursive: true });
-	await page.screenshot({ path: join(dir, `m7-${name}-${testInfo.project.name}.png`), fullPage: true });
-}
+const shot = shotter('m7', { fullPage: true });
 
 test('an old library is checked, merged and its folder added as a root', async ({ page }, testInfo) => {
 	const section = await openImport(page, testInfo, { import_run: [{ ok: result }] });

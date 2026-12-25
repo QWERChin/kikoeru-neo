@@ -1,6 +1,5 @@
-import { mkdirSync } from 'node:fs';
-import { join } from 'node:path';
-import { expect, test, type Page, type TestInfo } from '@playwright/test';
+import { expect, test, type Page } from '@playwright/test';
+import { navigate, shotter, signIn } from './helpers';
 
 // Adding, editing and deleting libraries in mock mode. The mock serves the
 // contract/m7 and contract/webdav samples: 本地作品 comes from config.toml,
@@ -9,21 +8,12 @@ import { expect, test, type Page, type TestInfo } from '@playwright/test';
 // src/lib/api/mock-roots.ts. Every test loads the app afresh.
 
 async function openSettings(page: Page) {
-	await page.goto('/login');
-	await page.getByRole('textbox', { name: '用户名' }).fill('admin');
-	await page.getByLabel('密码').fill('any password');
-	await page.getByRole('button', { name: '登录' }).click();
-	await expect(page.getByRole('heading', { name: '资料库', level: 1 })).toBeVisible();
-	await page.getByRole('navigation', { name: '主导航' }).getByRole('link', { name: '设置', exact: true }).click();
+	await signIn(page);
+	await navigate(page, '设置');
 	await expect(rows(page)).toHaveCount(3);
 }
 
-async function shot(page: Page, testInfo: TestInfo, name: string) {
-	const dir = process.env.KIKOERU_MOCK_SCREENSHOTS;
-	if (!dir) return;
-	mkdirSync(dir, { recursive: true });
-	await page.screenshot({ path: join(dir, `m7-${name}-${testInfo.project.name}.png`) });
-}
+const shot = shotter('m7');
 
 const rows = (page: Page) => page.getByRole('list', { name: '媒体库状态' }).getByRole('listitem');
 const row = (page: Page, name: string) => rows(page).filter({ hasText: name });

@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, test } from 'vitest';
+import { memoryStorage, throwingStorage as refusing } from './test/storage';
 import {
 	THEME_COLORS,
 	THEME_PREFERENCES,
@@ -10,26 +11,6 @@ import {
 	storedThemePreference,
 	type ThemeStorage
 } from './theme';
-
-function memoryStorage(initial: Record<string, string> = {}): ThemeStorage & { data: Record<string, string> } {
-	const data = { ...initial };
-	return {
-		data,
-		getItem: (key) => data[key] ?? null,
-		setItem: (key, value) => {
-			data[key] = value;
-		}
-	};
-}
-
-const refusing: ThemeStorage = {
-	getItem: () => {
-		throw new Error('SecurityError');
-	},
-	setItem: () => {
-		throw new Error('QuotaExceededError');
-	}
-};
 
 function fakeRoot() {
 	return { dataset: {} as Record<string, string> } as unknown as HTMLElement;

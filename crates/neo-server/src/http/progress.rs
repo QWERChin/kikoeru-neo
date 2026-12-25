@@ -15,6 +15,9 @@ use super::{
 const MAX_GROUP_PATH_BYTES: usize = 4096;
 
 fn check_group(group_path: &str) -> Result<(), HttpError> {
+    if neo_core::text::contains_nul(group_path) {
+        return Err(HttpError::invalid_request("group_path 不能包含空字符"));
+    }
     if group_path.len() > MAX_GROUP_PATH_BYTES {
         return Err(HttpError::invalid_request(format!(
             "group_path 最多 {MAX_GROUP_PATH_BYTES} 字节"

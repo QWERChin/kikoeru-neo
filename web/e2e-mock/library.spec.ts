@@ -1,24 +1,8 @@
-import { mkdirSync } from 'node:fs';
-import { join } from 'node:path';
-import { expect, test, type Page, type TestInfo } from '@playwright/test';
+import { expect, test, type Page } from '@playwright/test';
+import { navigate, shotter, signIn } from './helpers';
 
 // Sample titles come from contract/; "合成作品" are the mock's synthetic
 // works (src/lib/api/mock-catalog.ts): 90 in all, 56 of them by 示例社团.
-
-async function signIn(page: Page) {
-	await page.goto('/login');
-	await page.getByRole('textbox', { name: '用户名' }).fill('admin');
-	await page.getByLabel('密码').fill('any password');
-	await page.getByRole('button', { name: '登录' }).click();
-	await expect(page.getByRole('heading', { name: '资料库', level: 1 })).toBeVisible();
-}
-
-// The mock keeps favorites in memory, so tests move through the app's own
-// navigation instead of page.goto, which would reload it.
-async function navigate(page: Page, label: string) {
-	await page.getByRole('navigation', { name: '主导航' }).getByRole('link', { name: label, exact: true }).click();
-	await expect(page.getByRole('heading', { name: label === '最近播放' ? '最近' : label, level: 1 })).toBeVisible();
-}
 
 // A search filter is a ListPicker: a button that opens a sheet of choices.
 const filterButton = (page: Page, label: string) => page.getByRole('button', { name: new RegExp(`^${label} `) });
@@ -30,13 +14,7 @@ async function pickFilter(page: Page, label: string, option: string) {
 	await expect(sheet).toBeHidden();
 }
 
-async function shot(page: Page, testInfo: TestInfo, name: string) {
-	const dir = process.env.KIKOERU_MOCK_SCREENSHOTS;
-	if (!dir) return;
-	mkdirSync(dir, { recursive: true });
-	await page.waitForLoadState('networkidle');
-	await page.screenshot({ path: join(dir, `m3-${name}-${testInfo.project.name}.png`) });
-}
+const shot = shotter('m3', { networkIdle: true });
 
 const card = (page: Page, title: string) =>
 	page.getByRole('article').filter({ has: page.getByRole('heading', { name: title, exact: true }) });

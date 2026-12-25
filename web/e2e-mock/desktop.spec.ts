@@ -1,15 +1,9 @@
-import { mkdirSync } from 'node:fs';
-import { join } from 'node:path';
 import { expect, test, type Page, type TestInfo } from '@playwright/test';
 import type { DesktopState } from '../src/lib/api/types';
+import { box, shotter } from './helpers';
 import { commandCalls, stubShell, type ShellStub } from './shell-stub';
 
-async function shot(page: Page, testInfo: TestInfo, name: string) {
-	const dir = process.env.KIKOERU_MOCK_SCREENSHOTS;
-	if (!dir) return;
-	mkdirSync(dir, { recursive: true });
-	await page.screenshot({ path: join(dir, `m7-${name}-${testInfo.project.name}.png`) });
-}
+const shot = shotter('m7');
 
 const fresh: DesktopState = { mode: null, server_url: null, last_error: null };
 
@@ -122,12 +116,6 @@ const miniPlayer = (page: Page) => page.getByRole('region', { name: '迷你播�
 
 /** The height app.css gives the macOS title bar strip. */
 const TITLE_BAR = 40;
-
-async function box(locator: ReturnType<Page['locator']>) {
-	const found = await locator.boundingBox();
-	if (!found) throw new Error('not laid out');
-	return found;
-}
 
 test('under the macOS title bar the sidebar reaches the top and nothing sits under the traffic lights', async ({
 	page

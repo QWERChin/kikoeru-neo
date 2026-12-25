@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { memoryStorage, throwingStorage as throwing } from '../test/storage';
 import {
 	DEFAULT_VOLUME,
 	VOLUME_STEP,
@@ -7,29 +8,8 @@ import {
 	isNativeVolumeChange,
 	readVolume,
 	volumeKeyStep,
-	writeVolume,
-	type VolumeStorage
+	writeVolume
 } from './volume';
-
-function memoryStorage(initial: Record<string, string> = {}): VolumeStorage & { data: Record<string, string> } {
-	const data = { ...initial };
-	return {
-		data,
-		getItem: (key) => data[key] ?? null,
-		setItem: (key, value) => {
-			data[key] = value;
-		}
-	};
-}
-
-const throwing: VolumeStorage = {
-	getItem: () => {
-		throw new DOMException('blocked', 'SecurityError');
-	},
-	setItem: () => {
-		throw new DOMException('full', 'QuotaExceededError');
-	}
-};
 
 describe('volume persistence', () => {
 	it('reads back what was written', () => {

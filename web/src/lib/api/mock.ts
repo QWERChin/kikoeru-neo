@@ -19,7 +19,7 @@ import prepareReadyHls from '../../../../contract/m6/prepare-ready-hls.json';
 import taskDoneHls from '../../../../contract/m6/task-done-hls.json';
 import trackVideoSample from '../../../../contract/m6/track-video.json';
 import type { ApiRequest, ApiResponse, StreamTransport, Transport } from './transport';
-import type { ErrorCode, ErrorResponse, Progress, TrackFont, User, WorkSummary } from './types';
+import type { Progress, TrackFont, User, WorkSummary } from './types';
 import type { CircleRef, MetadataRequest, PrepareRequest, ScanRequest, TagRef, VaRef } from './types';
 import type { CleanupRequest, TagMergeRequest, TaskSnapshot, TrackItem, WorkDetail } from './types';
 import * as admin from './mock-admin';
@@ -48,6 +48,7 @@ import {
 	circles,
 	favoriteOrder,
 	historyOrder,
+	mockError as errorResponse,
 	moveToFront,
 	pageParams,
 	paginate,
@@ -82,10 +83,6 @@ export const MOCK_TASK_RUNNING_POLLS = 2;
 /** The sample's track ids belong to work 12; other works get shifted copies. */
 const SAMPLE_WORK_ID = workDetailSample.id;
 const TRACK_ID_STRIDE = 1000;
-
-function errorResponse(status: number, code: ErrorCode, message: string): ApiResponse {
-	return { status, body: { error: { code, message } } satisfies ErrorResponse };
-}
 
 function noContent(): ApiResponse {
 	return { status: 204, body: null };

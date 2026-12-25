@@ -171,8 +171,6 @@ Rust 依赖通告的不适用项和理由保存在 `.cargo/audit.toml`，前端�
 
 SQLx 暂时固定到上游提交 `ae659a0ca4e5e6708e589abc216f734deddb8e29`。它包含允许 `libsqlite3-sys 0.39.x` 的依赖范围修正，服务端和桌面版都使用 `libsqlite3-sys 0.39.1` 自带的 SQLite 3.54.1，修复 RUSTSEC-2026-0459。SQLx 0.9.0 的发布版仍将上限设为 `<0.38.0`，所以只更新锁文件不能选到修复版本。之后切回正式发布版时，两个 workspace 必须一起更新，并确认实际链接的 SQLite 不低于 3.54.0。
 
-前端保留 Svelte Vite 插件原有的 `deepmerge 4.3.1`，不维护替换库和适配补丁。GHSA-gcqx-w48m-w2h4 需要攻击者控制传入合并函数的对象，但插件只在配置阶段合并默认值、仓库中的 Svelte 配置和 `web/vite.config.ts` 传入的选项。这些配置文件本身就会作为 JavaScript 执行，属于可信的构建输入。发布包只包含构建后的静态前端，服务端和桌面版均不运行 Vite，用户请求和媒体资料不会进入该合并函数。因此审计为 `deepmerge 4.3.1` 经 Svelte Vite 插件 `7.3.1` 引入的三条已评估路径记录例外，首次到期日为 2026-12-10，判断不依赖局域网部署。若以后接收不可信的构建配置或将该库用于运行时数据处理，必须重新评估并移除这项例外。
-
 ## Docker
 
 只安装 Docker 的机器可以在仓库根目录运行 `docker build -t kikoeru-neo .`。根目录 Dockerfile 在按标签和多架构摘要固定的 Nix builder 中构建 `docker-rootfs`，最终 `FROM scratch` 只复制运行闭包。x86_64 和 aarch64 都使用原生 builder，不做交叉模拟。`.dockerignore` 只允许构建输入进入上下文，不带 `.git` 或本地数据，因此该路径不写提交号和提交时间，也不提供提交号 build argument。

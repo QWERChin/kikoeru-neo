@@ -20,7 +20,7 @@ use futures_util::StreamExt;
 use neo_core::dto::ErrorCode;
 use neo_db::media::{self, TrackFile};
 use neo_media::zip::ZipWriter;
-use neo_storage::Source;
+use neo_storage::{Source, Storage, StorageError};
 use serde::Deserialize;
 use tokio::{
     io::{AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt},
@@ -31,7 +31,7 @@ use tokio_util::{io::ReaderStream, sync::CancellationToken};
 use super::{
     AppState, HttpError,
     extract::{ApiPath, ApiQuery, MediaUser},
-    media::{source_in, storage_of},
+    media::{source_in, storage_error, storage_of},
 };
 
 /// Archives being written at once. More would compete for the disk and,
@@ -81,6 +81,35 @@ pub async fn download(
             "这里没有可以下载的文件",
         ));
     }
+    // Resolve every root's storage once under `lock_root_changes()` while
+    // verifying `source_version` matches the track rows, so a concurrent root
+    // relocation cannot mix old DB entries with new root storage.
+    let mut storages: HashMap<String, (i64, Arc<dyn Storage>)> = HashMap::new();
+    {
+        let _changes = state.lock_root_changes().await;
+        for file in &files {
+            if let Some((version, _)) = storages.get(&file.root_id) {
+                if *version != file.source_version {
+                    return Err(storage_error(StorageError::Unavailable(
+                        "the library location changed".to_owned(),
+                    )));
+                }
+                continue;
+            }
+            if media::source_version(state.db(), &file.root_id).await? != Some(file.source_version)
+            {
+                return Err(storage_error(StorageError::Unavailable(
+                    "the library location changed".to_owned(),
+                )));
+            }
+            let storage = storage_of(&state, &file.root_id)?;
+            storages.insert(file.root_id.clone(), (file.source_version, storage));
+        }
+    }
+    let storages: HashMap<String, Arc<dyn Storage>> = storages
+        .into_iter()
+        .map(|(id, (_, storage))| (id, storage))
+        .collect();
     let permit = Arc::clone(state.archives())
         .try_acquire_owned()
         .map_err(|_| {
@@ -103,7 +132,7 @@ pub async fn download(
     tokio::spawn(async move {
         let _permit = permit;
         let written = tokio::select! {
-            written = write_archive(&state, files, writer) => written,
+            written = write_archive(&state, files, storages, writer) => written,
             () = disconnected.cancelled() => Err("the client disconnected".to_owned()),
         };
         if let Err(error) = written {
@@ -135,20 +164,12 @@ pub async fn download(
 async fn write_archive(
     state: &AppState,
     files: Vec<TrackFile>,
+    storages: HashMap<String, Arc<dyn Storage>>,
     writer: tokio::io::DuplexStream,
 ) -> Result<(), String> {
     let mut zip = ZipWriter::new(StallWriter::new(writer, state.transfer_stall()));
     let mut names = Names::default();
     let mut buffer = vec![0u8; 64 * 1024];
-    // Taken once, so a root edited during the download cannot mix files
-    // from its old and new location into one archive.
-    let mut storages = HashMap::new();
-    for file in &files {
-        if !storages.contains_key(&file.root_id) {
-            let storage = storage_of(state, &file.root_id).map_err(|e| e.message)?;
-            storages.insert(file.root_id.clone(), storage);
-        }
-    }
     for file in files {
         let name = names.add(&file.display_path);
         let storage = &storages[&file.root_id];

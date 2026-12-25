@@ -4,7 +4,7 @@
 mod common;
 
 use axum::http::StatusCode;
-use common::{App, Req, app, app_with, assert_error};
+use common::{App, Req, app, app_with, assert_error, ffmpeg_video};
 
 /// "[Script Info]" and a line of Japanese, in Shift_JIS as many library ass
 /// files are.
@@ -69,12 +69,7 @@ async fn library() -> (App, String, String) {
         .execute(&app.db.sqlite().unwrap().write)
         .await
         .unwrap();
-    let version: i64 = sqlx::query_scalar("SELECT token_version FROM users WHERE id = ?")
-        .bind(alice)
-        .fetch_one(&app.db.sqlite().unwrap().read)
-        .await
-        .unwrap();
-    let media = app.media_token(alice, version);
+    let media = app.media_token_for(alice).await;
     let token = app.login("alice").await;
     (app, token, media)
 }
@@ -162,29 +157,6 @@ async fn fonts_lists_the_work_s_font_files() {
     assert_error(status, &body, StatusCode::NOT_FOUND, "not_found");
 }
 
-/// A test picture with a tone, encoded as `codecs`.
-fn movie(path: &std::path::Path, seconds: u32, codecs: &[&str]) {
-    let status = std::process::Command::new("ffmpeg")
-        .args([
-            "-nostdin",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-f",
-            "lavfi",
-            "-i",
-        ])
-        .arg(format!("testsrc=size=320x240:rate=25:duration={seconds}"))
-        .args(["-f", "lavfi", "-i"])
-        .arg(format!("sine=duration={seconds}"))
-        .args(codecs)
-        .arg("-y")
-        .arg(path)
-        .status()
-        .expect("ffmpeg must be on PATH for these tests");
-    assert!(status.success());
-}
-
 /// A work with an H.264 + AAC mp4 and the same streams in matroska.
 async fn videos() -> (App, String, String) {
     videos_in(app().await).await
@@ -212,8 +184,8 @@ async fn videos_in(app: App) -> (App, String, String) {
     let dir = app.library().join("RJ002");
     std::fs::create_dir_all(&dir).unwrap();
     let h264 = ["-c:v", "libx264", "-g", "25", "-c:a", "aac"];
-    movie(&dir.join("a.mp4"), 8, &h264);
-    movie(&dir.join("b.mkv"), 8, &h264);
+    ffmpeg_video(&dir.join("a.mp4"), 8, &h264);
+    ffmpeg_video(&dir.join("b.mkv"), 8, &h264);
     app.exec(
         "INSERT INTO roots (id, display_name) VALUES ('lib', 'Lib');
          INSERT INTO works (id, code, title, metadata_src, created_at, updated_at)
@@ -225,43 +197,33 @@ async fn videos_in(app: App) -> (App, String, String) {
            (22, 2, 2, CAST('b.mkv' AS BLOB), 'b.mkv', 'b', 'video');",
     )
     .await;
-    let version: i64 = sqlx::query_scalar("SELECT token_version FROM users WHERE id = ?")
-        .bind(alice)
-        .fetch_one(&app.db.sqlite().unwrap().read)
-        .await
-        .unwrap();
-    let media = app.media_token(alice, version);
+    let media = app.media_token_for(alice).await;
     let token = app.login("alice").await;
     (app, token, media)
 }
 
-fn browser() -> serde_json::Value {
-    serde_json::json!({"can_play": ["video/mp4", "audio/mpeg", "audio/mp4"]})
-}
-
-async fn wait_done(app: &App, token: &str, task_id: &serde_json::Value) -> serde_json::Value {
-    for _ in 0..600 {
-        let (_, task) = app
-            .send(Req::get(&format!("/api/tasks/{task_id}")).token(token))
-            .await;
-        if !matches!(task["state"].as_str(), Some("queued" | "running")) {
-            return task;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+async fn prepare_video(
+    app: &App,
+    token: &str,
+    track: i64,
+    force: bool,
+) -> (StatusCode, serde_json::Value) {
+    let mut body = serde_json::json!({"can_play": ["video/mp4", "audio/mpeg", "audio/mp4"]});
+    if force {
+        body["force_fallback"] = true.into();
     }
-    panic!("task {task_id} did not finish");
+    app.send(
+        Req::post(&format!("/api/tracks/{track}/prepare"))
+            .token(token)
+            .json(body),
+    )
+    .await
 }
 
 #[tokio::test]
 async fn an_mp4_the_browser_plays_is_streamed_as_it_is() {
     let (app, token, _) = videos().await;
-    let (status, body) = app
-        .send(
-            Req::post("/api/tracks/21/prepare")
-                .token(&token)
-                .json(browser()),
-        )
-        .await;
+    let (status, body) = prepare_video(&app, &token, 21, false).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["url"], "/api/tracks/21/stream");
     assert_eq!(body["mime_type"], "video/mp4");
@@ -275,27 +237,14 @@ async fn matroska_is_remuxed_to_hls_with_signed_segments() {
         .await;
     assert_eq!(status, StatusCode::CONFLICT, "nothing published yet");
 
-    let (status, body) = app
-        .send(
-            Req::post("/api/tracks/22/prepare")
-                .token(&token)
-                .json(browser()),
-        )
-        .await;
+    let (status, body) = prepare_video(&app, &token, 22, false).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
-    let task = wait_done(&app, &token, &body["task_id"]).await;
-    assert_eq!(task["state"], "done", "{task}");
+    let task = app.wait_done(&token, &body["task_id"]).await;
     assert_eq!(task["result"]["url"], "/api/tracks/22/hls/index.m3u8");
     assert_eq!(task["result"]["mime_type"], "application/vnd.apple.mpegurl");
 
     // A second prepare finds the published set.
-    let (status, body) = app
-        .send(
-            Req::post("/api/tracks/22/prepare")
-                .token(&token)
-                .json(browser()),
-        )
-        .await;
+    let (status, body) = prepare_video(&app, &token, 22, false).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["url"], "/api/tracks/22/hls/index.m3u8");
 
@@ -341,14 +290,8 @@ async fn matroska_is_remuxed_to_hls_with_signed_segments() {
 #[tokio::test]
 async fn an_api_token_is_never_copied_into_the_playlist() {
     let (app, token, _) = videos().await;
-    let (_, body) = app
-        .send(
-            Req::post("/api/tracks/22/prepare")
-                .token(&token)
-                .json(browser()),
-        )
-        .await;
-    wait_done(&app, &token, &body["task_id"]).await;
+    let (_, body) = prepare_video(&app, &token, 22, false).await;
+    app.wait_task(&token, &body["task_id"]).await;
     let (status, _, playlist) = app
         .send_raw(Req::get("/api/tracks/22/hls/index.m3u8").token(&token))
         .await;
@@ -365,14 +308,8 @@ async fn an_api_token_is_never_copied_into_the_playlist() {
 #[tokio::test]
 async fn segment_names_are_checked_and_auth_is_required() {
     let (app, token, _) = videos().await;
-    let (_, body) = app
-        .send(
-            Req::post("/api/tracks/22/prepare")
-                .token(&token)
-                .json(browser()),
-        )
-        .await;
-    wait_done(&app, &token, &body["task_id"]).await;
+    let (_, body) = prepare_video(&app, &token, 22, false).await;
+    app.wait_task(&token, &body["task_id"]).await;
     let set = current_set(&app, &token, 22).await;
     for bad in [
         format!("{set}/seg-1.ts"),
@@ -416,18 +353,9 @@ async fn current_set(app: &App, token: &str, track: i64) -> String {
 #[tokio::test]
 async fn a_fallback_request_transcodes_even_a_playable_mp4() {
     let (app, token, _) = videos().await;
-    let mut request = browser();
-    request["force_fallback"] = true.into();
-    let (status, body) = app
-        .send(
-            Req::post("/api/tracks/21/prepare")
-                .token(&token)
-                .json(request),
-        )
-        .await;
+    let (status, body) = prepare_video(&app, &token, 21, true).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
-    let task = wait_done(&app, &token, &body["task_id"]).await;
-    assert_eq!(task["state"], "done", "{task}");
+    app.wait_done(&token, &body["task_id"]).await;
     let (status, _, playlist) = app
         .send_raw(Req::get("/api/tracks/21/hls/index.m3u8").token(&token))
         .await;
@@ -442,26 +370,11 @@ async fn a_fallback_request_transcodes_even_a_playable_mp4() {
 #[tokio::test]
 async fn with_video_transcoding_off_a_remux_plays_and_a_transcode_is_refused() {
     let (app, token, _) = videos_without_transcoding().await;
-    let (status, body) = app
-        .send(
-            Req::post("/api/tracks/22/prepare")
-                .token(&token)
-                .json(browser()),
-        )
-        .await;
+    let (status, body) = prepare_video(&app, &token, 22, false).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
-    let task = wait_done(&app, &token, &body["task_id"]).await;
-    assert_eq!(task["state"], "done", "{task}");
+    app.wait_done(&token, &body["task_id"]).await;
 
-    let mut request = browser();
-    request["force_fallback"] = true.into();
-    let (status, body) = app
-        .send(
-            Req::post("/api/tracks/21/prepare")
-                .token(&token)
-                .json(request),
-        )
-        .await;
+    let (status, body) = prepare_video(&app, &token, 21, true).await;
     assert_error(status, &body, StatusCode::FORBIDDEN, "forbidden");
     assert!(
         body["error"]["message"]
@@ -475,31 +388,14 @@ async fn with_video_transcoding_off_a_remux_plays_and_a_transcode_is_refused() {
 #[tokio::test]
 async fn a_playlist_keeps_its_rendition_when_a_transcode_appears() {
     let (app, token, media) = videos().await;
-    let (_, body) = app
-        .send(
-            Req::post("/api/tracks/22/prepare")
-                .token(&token)
-                .json(browser()),
-        )
-        .await;
-    wait_done(&app, &token, &body["task_id"]).await;
+    let (_, body) = prepare_video(&app, &token, 22, false).await;
+    app.wait_task(&token, &body["task_id"]).await;
     let copy_set = current_set(&app, &token, 22).await;
     let copy_segment = format!("/api/tracks/22/hls/{copy_set}/seg-00000.ts?token={media}");
     let (_, _, before) = app.send_raw(Req::get(&copy_segment)).await;
 
-    let mut fallback = browser();
-    fallback["force_fallback"] = true.into();
-    let (_, body) = app
-        .send(
-            Req::post("/api/tracks/22/prepare")
-                .token(&token)
-                .json(fallback),
-        )
-        .await;
-    assert_eq!(
-        wait_done(&app, &token, &body["task_id"]).await["state"],
-        "done"
-    );
+    let (_, body) = prepare_video(&app, &token, 22, true).await;
+    app.wait_done(&token, &body["task_id"]).await;
 
     // The copy playlist's segments still come from the copy.
     let (status, _, after) = app.send_raw(Req::get(&copy_segment)).await;
@@ -508,46 +404,28 @@ async fn a_playlist_keeps_its_rendition_when_a_transcode_appears() {
     // A new playlist now points at the transcode.
     assert_ne!(current_set(&app, &token, 22).await, copy_set);
     // And a remux request is answered from it instead of copying again.
-    let (status, body) = app
-        .send(
-            Req::post("/api/tracks/22/prepare")
-                .token(&token)
-                .json(browser()),
-        )
-        .await;
+    let (status, body) = prepare_video(&app, &token, 22, false).await;
     assert_eq!(status, StatusCode::OK, "{body}");
 }
 
 #[tokio::test]
 async fn a_playlist_keeps_its_set_when_the_source_changes() {
     let (app, token, media) = videos().await;
-    let (_, body) = app
-        .send(
-            Req::post("/api/tracks/22/prepare")
-                .token(&token)
-                .json(browser()),
-        )
-        .await;
-    wait_done(&app, &token, &body["task_id"]).await;
+    let (_, body) = prepare_video(&app, &token, 22, false).await;
+    app.wait_task(&token, &body["task_id"]).await;
     let old_set = current_set(&app, &token, 22).await;
     let old_segment = format!("/api/tracks/22/hls/{old_set}/seg-00000.ts?token={media}");
     let (_, _, before) = app.send_raw(Req::get(&old_segment)).await;
 
     // A different file now sits at the same path.
-    movie(
+    ffmpeg_video(
         &app.library().join("RJ002/b.mkv"),
         14,
         &["-c:v", "libx264", "-g", "50", "-c:a", "aac"],
     );
-    let (status, body) = app
-        .send(
-            Req::post("/api/tracks/22/prepare")
-                .token(&token)
-                .json(browser()),
-        )
-        .await;
+    let (status, body) = prepare_video(&app, &token, 22, false).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
-    wait_done(&app, &token, &body["task_id"]).await;
+    app.wait_task(&token, &body["task_id"]).await;
     assert_ne!(current_set(&app, &token, 22).await, old_set);
 
     // The old playlist's segments still come from the old set.
@@ -568,12 +446,7 @@ async fn a_video_transcode_queued_under_other_settings_is_interrupted_on_restart
             '{\"track_id\": 21, \"key\": \"k\", \"output\": \"hls-transcode\", \"params\": \"hls-h264-aac-6s\"}', 0, 0)",
     )
     .await;
-    let state = app.state.clone();
-    app.state
-        .scheduler()
-        .recover(|row| neo_server::http::rebuild_task(&state, row))
-        .await
-        .unwrap();
+    app.recover_tasks().await;
     let admin = app.login("admin").await;
     for id in [60, 61] {
         let (_, body) = app
@@ -582,14 +455,6 @@ async fn a_video_transcode_queued_under_other_settings_is_interrupted_on_restart
         assert_eq!(body["state"], "interrupted", "{id}: {body}");
     }
     // The player's next prepare starts it again under the current settings.
-    let mut request = browser();
-    request["force_fallback"] = true.into();
-    let (status, body) = app
-        .send(
-            Req::post("/api/tracks/21/prepare")
-                .token(&token)
-                .json(request),
-        )
-        .await;
+    let (status, body) = prepare_video(&app, &token, 21, true).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
 }

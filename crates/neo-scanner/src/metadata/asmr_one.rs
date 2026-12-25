@@ -3,17 +3,20 @@
 //! `src/scraper/asmrOne.ts`: the same mirrors in the same order, the same
 //! `locale=zh-cn` cookie, and the kikoeru `workInfo` answer.
 
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
-use neo_core::date::is_calendar_date;
-use reqwest::{Client, ClientBuilder, StatusCode, header};
+use neo_core::{date::is_calendar_date, dto::Id};
+use reqwest::{ClientBuilder, StatusCode, header};
 use serde_json::Value;
 use tokio::{sync::Mutex, time::Instant};
 use url::Url;
 
 use super::{
     Circle, MetadataError, MetadataProvider, MetadataSource, RawTag, WorkMetadata,
-    proxy::{self, ProxyChoice, SharedClient},
+    proxy::{
+        self, MAX_COVER_BYTES, MAX_METADATA_BYTES, PacedClient, ProxyChoice, StatusAction,
+        client_builder, limited_redirects, non_empty_array, parse_names,
+    },
 };
 
 /// The mirrors 0.6.17 tries, in its order.
@@ -64,9 +67,8 @@ impl Default for AsmrOneConfig {
 }
 
 pub struct AsmrOneProvider {
-    client: SharedClient,
+    client: PacedClient,
     config: AsmrOneConfig,
-    last: Mutex<Option<Instant>>,
     /// The mirror in use and when it was chosen.
     chosen: Mutex<Option<(Url, Instant)>>,
 }
@@ -76,21 +78,19 @@ const LOCALE_COOKIE: &str = "locale=zh-cn";
 
 impl AsmrOneProvider {
     pub fn new(config: AsmrOneConfig) -> Result<Self, MetadataError> {
-        let client = proxy::build(builder(&config), &config.proxy)?;
+        let client = PacedClient::new(
+            proxy::build(builder(&config), &config.proxy)?,
+            config.spacing,
+            config.retries,
+            config.backoff,
+            Some(config.wait_budget),
+            "an asmr.one",
+        );
         Ok(Self {
-            client: SharedClient::new(client),
+            client,
             config,
-            last: Mutex::new(None),
             chosen: Mutex::new(None),
         })
-    }
-
-    async fn pace(&self) {
-        let mut last = self.last.lock().await;
-        if let Some(at) = *last {
-            tokio::time::sleep_until(at + self.config.spacing).await;
-        }
-        *last = Some(Instant::now());
     }
 
     /// The mirror to use: the cached one while it is fresh, otherwise the
@@ -107,7 +107,7 @@ impl AsmrOneProvider {
             let Ok(probe) = mirror.join("api/workInfo/1") else {
                 continue;
             };
-            self.pace().await;
+            self.client.pace().await;
             let answer = self
                 .client
                 .get()
@@ -135,97 +135,32 @@ impl AsmrOneProvider {
         ))
     }
 
-    /// GET with spacing, retries and Retry-After, body included. 404 is a
-    /// definite answer; other 4xx answers are not retried either.
-    async fn get(&self, url: Url) -> Result<Vec<u8>, MetadataError> {
-        let mut delay = self.config.backoff;
-        let mut budget = self.config.wait_budget;
-        let mut attempt = 0;
-        loop {
-            self.pace().await;
-            let answer = self
-                .client
-                .get()
-                .get(url.clone())
-                .header(header::COOKIE, LOCALE_COOKIE)
-                .send()
-                .await;
-            let mut wait = None;
-            let error = match answer {
-                Ok(response) if response.status().is_success() => match response.bytes().await {
-                    Ok(body) => return Ok(body.to_vec()),
-                    Err(e) => format!("{url}: {e}"),
+    async fn get(&self, url: Url, max_bytes: usize) -> Result<Vec<u8>, MetadataError> {
+        self.client
+            .get_bytes(
+                url,
+                max_bytes,
+                |req| req.header(header::COOKIE, LOCALE_COOKIE),
+                |_, resp| match resp.status() {
+                    StatusCode::NOT_FOUND => StatusAction::NotFound,
+                    s if s.is_redirection() => StatusAction::NotFound,
+                    StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE => {
+                        StatusAction::RetryAfter
+                    }
+                    s if s.is_client_error() => StatusAction::Fail,
+                    _ => StatusAction::Retry,
                 },
-                // A redirect the client did not follow left the mirrors,
-                // which counts as no such file, not as an outage.
-                Ok(response)
-                    if response.status() == StatusCode::NOT_FOUND
-                        || response.status().is_redirection() =>
-                {
-                    return Err(MetadataError::NotFound);
-                }
-                Ok(response)
-                    if matches!(
-                        response.status(),
-                        StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
-                    ) =>
-                {
-                    wait = retry_after(response.headers());
-                    format!("{url}: HTTP {}", response.status())
-                }
-                Ok(response) if response.status().is_client_error() => {
-                    return Err(MetadataError::Unavailable(format!(
-                        "{url}: HTTP {}",
-                        response.status()
-                    )));
-                }
-                Ok(response) => format!("{url}: HTTP {}", response.status()),
-                Err(e) => format!("{url}: {e}"),
-            };
-            if attempt >= self.config.retries {
-                return Err(MetadataError::Unavailable(error));
-            }
-            attempt += 1;
-            let pause = wait.unwrap_or(delay);
-            if pause > budget {
-                return Err(MetadataError::Unavailable(format!(
-                    "{error}, and asked to wait {pause:?}"
-                )));
-            }
-            budget -= pause;
-            tracing::debug!(%error, attempt, "retrying an asmr.one request");
-            tokio::time::sleep(pause).await;
-            delay *= 2;
-        }
+            )
+            .await
     }
 }
 
 fn builder(config: &AsmrOneConfig) -> ClientBuilder {
     let origins: Vec<url::Origin> = config.mirrors.iter().map(Url::origin).collect();
-    let redirects = reqwest::redirect::Policy::custom(move |attempt| {
-        if attempt.previous().len() >= 5 {
-            attempt.error("too many redirects")
-        } else if origins.contains(&attempt.url().origin()) {
-            attempt.follow()
-        } else {
-            attempt.stop()
-        }
-    });
-    Client::builder()
-        .timeout(config.timeout)
-        .redirect(redirects)
-        .user_agent(concat!("kikoeru-neo/", env!("CARGO_PKG_VERSION")))
-}
-
-/// `Retry-After` as seconds or an HTTP date.
-pub(super) fn retry_after(headers: &header::HeaderMap) -> Option<Duration> {
-    let value = headers.get(header::RETRY_AFTER)?.to_str().ok()?.trim();
-    if let Ok(secs) = value.parse::<u64>() {
-        return Some(Duration::from_secs(secs));
-    }
-    httpdate::parse_http_date(value)
-        .ok()
-        .map(|at| at.duration_since(SystemTime::now()).unwrap_or_default())
+    client_builder(
+        config.timeout,
+        limited_redirects(move |url| origins.contains(&url.origin())),
+    )
 }
 
 /// The number asmr.one files a work under: the code's digits without
@@ -255,7 +190,7 @@ impl MetadataProvider for AsmrOneProvider {
         let url = mirror
             .join(&format!("api/workInfo/{number}"))
             .map_err(|e| MetadataError::Unavailable(e.to_string()))?;
-        let body = self.get(url.clone()).await?;
+        let body = self.get(url.clone(), MAX_METADATA_BYTES).await?;
         let info: Value = serde_json::from_slice(&body)
             .map_err(|e| MetadataError::Unavailable(format!("{url}: {e}")))?;
         if !same_work(&info, number) {
@@ -271,7 +206,7 @@ impl MetadataProvider for AsmrOneProvider {
             tracing::warn!(%url, "refusing a cover outside the asmr.one mirrors");
             return Err(MetadataError::NotFound);
         }
-        self.get(url.clone()).await
+        self.get(url.clone(), MAX_COVER_BYTES).await
     }
 
     /// The chosen mirror goes too: the one that answered before may not be
@@ -308,7 +243,7 @@ fn parse_work_info(info: &Value, mirror: &Url) -> Option<WorkMetadata> {
         .or_else(|| {
             info.get("circle_id")
                 .and_then(Value::as_i64)
-                .filter(|n| *n > 0)
+                .filter(|&n| Id::try_from(n).is_ok())
         });
     let circle = circle_id.map(|id| Circle {
         id,
@@ -317,15 +252,7 @@ fn parse_work_info(info: &Value, mirror: &Url) -> Option<WorkMetadata> {
             .or_else(|| text(info, "name"))
             .unwrap_or_default(),
     });
-    let vas = info
-        .get("vas")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|v| v.get("name")?.as_str())
-        .map(|n| n.trim().to_owned())
-        .filter(|n| !n.is_empty())
-        .collect();
+    let vas = parse_names(info.get("vas"));
     let tags = info
         .get("tags")
         .and_then(Value::as_array)
@@ -344,11 +271,6 @@ fn parse_work_info(info: &Value, mirror: &Url) -> Option<WorkMetadata> {
         })
         .filter(|t| !t.name.is_empty())
         .collect();
-    let non_empty = |key: &str| {
-        info.get(key)
-            .filter(|v| v.as_array().is_some_and(|a| !a.is_empty()))
-            .cloned()
-    };
     // The cover must come from the mirror that answered: same scheme, host
     // and port.
     let cover_url = info
@@ -371,9 +293,12 @@ fn parse_work_info(info: &Value, mirror: &Url) -> Option<WorkMetadata> {
         dl_count: info.get("dl_count").and_then(Value::as_i64),
         price: info.get("price").and_then(Value::as_i64),
         rate_average: info.get("rate_average_2dp").and_then(Value::as_f64),
-        rate_count: info.get("rate_count").and_then(Value::as_i64),
-        rank: non_empty("rank"),
-        rate_count_detail: non_empty("rate_count_detail"),
+        rate_count: info
+            .get("rate_count")
+            .and_then(Value::as_i64)
+            .filter(|&n| u32::try_from(n).is_ok()),
+        rank: non_empty_array(info, "rank"),
+        rate_count_detail: non_empty_array(info, "rate_count_detail"),
         cover_url,
     })
 }

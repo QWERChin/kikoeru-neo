@@ -1,0 +1,38 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT id AS \"id!\", duplicate_of\n                   FROM tracks\n                   WHERE work_id = $1\n                     AND location_id <> $2\n                     AND rel_path = $3\n                     AND size = $4\n                     AND (duplicate_of IS NULL OR duplicate_of = $5)\n                   ORDER BY missing_at IS NOT NULL, duplicate_of IS NOT NULL, location_id, id",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "tracks",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "duplicate_of",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "tracks",
+            "name": "duplicate_of"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 5
+    },
+    "nullable": [
+      false,
+      true
+    ]
+  },
+  "hash": "8700511518c9b63ef70814f894ba06cae02742a9d9089eeb19ef983190188de9"
+}
