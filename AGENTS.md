@@ -26,19 +26,28 @@ the task. Human contributors start with `CONTRIBUTING.md` or
   through ts-rs into `web/src/lib/api/types/`. Generate these files rather
   than editing or committing them. Never hand-write API response types.
 - Shared business SQL lives in `crates/neo-db/queries/`, compiled by
-  `neo-db-sqlite` and `neo-db-postgres`. Migrations, database copying,
-  backend-specific statements and tests are explicit exceptions. Read
-  `book/src/data-model.md` before changing these boundaries. Handlers,
-  scans and imports call `neo_db` functions instead of writing SQL.
+  `neo-db-sqlite` and `neo-db-postgres` against committed offline caches
+  (`crates/neo-db-sqlite/.sqlx/` and `crates/neo-db-postgres/.sqlx/`).
+  Migrations, database copying, backend-specific statements and tests are
+  explicit exceptions. Read `book/src/data-model.md` before changing these
+  boundaries. Handlers, scans and imports call `neo_db` functions instead of
+  writing SQL.
 - `web/` owns the browser frontend and shared desktop UI.
-  `desktop/src-tauri/` is a separate Rust workspace for the desktop shell.
-- `flake.nix`, `nix/` and `.github/workflows/` define packaging and checks.
-  `scripts/` holds their supporting tools.
+  `desktop/src-tauri/` is a separate Rust workspace with its own
+  `Cargo.lock`, excluded from `flake.nix`'s `rustSrc`. Keep root-workspace
+  tests independent of `desktop/src-tauri/` files; put desktop shell and
+  desktop lockfile invariants inside `desktop/src-tauri/`.
+- `flake.nix`, `nix/`, `Dockerfile`, `.devcontainer/`,
+  `packaging/systemd/`, `.github/workflows/` and `scripts/` define
+  packaging, container images, checks and supporting tools.
 - `book/src/migration.md` documents the legacy data format and import
   rules. No separate source checkout is required to contribute.
-- `openlist-client` is pinned by revision in `Cargo.toml` from
-  `https://github.com/chinrw/openlist-client`. Propose dependency changes
-  in that project before updating the pin here.
+- Pinned Git dependencies: `openlist-client` is pinned by revision in
+  `Cargo.toml` from `https://github.com/chinrw/openlist-client` (propose
+  dependency changes there before updating the pin here). `sqlx` is pinned
+  to `https://github.com/transact-rs/sqlx` in both root `Cargo.toml` and
+  `desktop/src-tauri/Cargo.toml`; keep both workspaces on the same revision
+  so SQLite has a single driver in the graph.
 
 ## Keep changes coherent
 
@@ -55,13 +64,16 @@ Contract tests compare complete JSON values, including nulls and sample
 values. Do not agree on fields outside the contract.
 
 After changing a query macro or migration, run `scripts/sqlx-prepare.sh`
-in `nix develop` and include both backend crates' `.sqlx/` directories.
-The data-model chapter describes portable SQL and backend exceptions.
+in `nix develop` and include both `crates/neo-db-sqlite/.sqlx/` and
+`crates/neo-db-postgres/.sqlx/`. Use `scripts/sqlx-prepare.sh --check` for
+a read-only freshness check. The data-model chapter describes portable SQL
+and backend exceptions.
 
 Preserve host-level Cargo build-directory settings. Do not set
 `CARGO_TARGET_DIR` or add `target-dir` or `build-dir` to the repository's
 `.cargo/config.toml`. Before removing a merged task worktree, run
-`cargo clean` there so its build output is removed too.
+`cargo clean` there (and `cargo clean --manifest-path desktop/src-tauri/Cargo.toml`
+if the desktop shell was built) so its build output is removed too.
 
 ## Coordinate parallel work
 
@@ -84,11 +96,38 @@ When splitting a task between agents, agree on file ownership first:
 ## Verify and review
 
 Run the checks described in `CONTRIBUTING.md` and `book/src/testing.md`.
-Use focused checks during development, then `nix flake check` for the final
-change. Report skipped checks and platform gaps. The full Rust, browser,
-Windows cross-compilation and VM check set is defined only on x86_64 Linux.
-Build changed book pages with `nix build .#book --no-link` and check links.
-CI skips documentation-only paths, so those checks remain necessary locally.
+Use focused checks during development, then verify affected targets (or
+`nix flake check` when full local verification is needed) for the final
+change. Report skipped checks and platform gaps.
+
+- The full check set is defined only on `x86_64-linux`. `nix flake check`
+  runs Rust lint/tests (`rust-lint`, `rust-test`, selected PostgreSQL
+  targets in `rust-test-pg`), Playwright E2E (`e2e`, `e2e-mock`), the
+  separate desktop workspace (`desktop`), Windows cross-checks (`windows`,
+  `desktop-windows`), NixOS VM checks (`docker`, `nixos`, `systemd` —
+  require `/dev/kvm`), `codex-review`, and packaging/release checks.
+- When a PR runs GitHub Actions CI (`x86_64-linux` flake matrix, which
+  includes `docker`, `nixos`, and `systemd`), do not run NixOS VM checks
+  locally — rely on the CI results instead. Run VM checks locally only
+  when debugging VM failures or verifying changes where CI does not run.
+- Root `cargo test --workspace --locked` covers the server crates' unit,
+  integration, `proptest_bugs` and `invariant_*_fixes` suites, not
+  `desktop/src-tauri/`; check desktop locally with
+  `cargo test --manifest-path desktop/src-tauri/Cargo.toml --locked` or
+  `nix build .#checks.x86_64-linux.desktop --no-link`. Frontend unit,
+  property (`*.prop.test.ts`) and `invariant-fixes.test.ts` tests run with
+  `pnpm test` in `web/`.
+- Manual suites outside `nix flake check`: run
+  `python3 scripts/tests/test_bug_properties.py` after changing scripts,
+  container images, audit rules or release tooling. Synthetic benchmarks
+  live in `crates/neo-server/examples/perf_bench.rs`
+  (`cargo run --release --locked -p neo-server --example perf_bench`),
+  `web/vitest.bench.config.ts` (`pnpm exec vitest run -c vitest.bench.config.ts`),
+  `scripts/bench.py` and `scripts/soak.py`.
+- CI skips documentation-only paths (`book/**`, `docs/**`, `AGENTS.md`,
+  `README*.md`, `CONTRIBUTING*.md`), so run `nix build .#book --no-link`
+  and verify links locally. Changes to `.agents/skills/kikoeru-code-review/**`
+  are checked by `nix build .#checks.x86_64-linux.codex-review --no-link`.
 
 CI sandboxes may have no `/usr/bin/env`, and `/homeless-shelter` is not a
 writable home. Use `#!/bin/sh` for portable test fixtures. Checks that write

@@ -22,7 +22,7 @@ kikoeru-neo.nixosModules.default
 }
 ```
 
-`flake.lock` 固定实际使用的源码版本，保存它以便重建。上面的配置使用 SQLite，数据在 `/var/lib/kikoeru-neo`，运行用户和组都是 `kikoeru-neo`。模块选项见[配置](configuration.md)。
+`flake.lock` 固定实际使用的源码版本，保存它以便重建。上面的配置使用 SQLite，数据在 `/var/lib/kikoeru-neo`，运行用户和组都是 `kikoeru-neo`。模块选项见[配置](configuration.md#nixos-模块选项)。
 
 ## 激活、创建管理员、打开页面
 
@@ -48,9 +48,9 @@ ssh -L 8888:127.0.0.1:8888 media.example.lan
 
 本地媒体目录应让 `kikoeru-neo` 用户有目录遍历权限和文件读取权限。可以通过已有的媒体组或 ACL 授予只读权限，不要把应用数据目录改成同组可写。模块通过 systemd 把媒体文件系统设为只读，只有数据目录可写。
 
-`settings` 会写进所有本机用户都能读取的 Nix store，因此不要在其中写密码。界面中添加的远端密码存在数据目录里。声明式媒体库使用 `password_file`，由自己的密钥管理工具提供文件，见[媒体库](libraries.md)。
+`settings` 会写进所有本机用户都能读取的 Nix store，因此不要在其中写密码。界面中添加的远端密码存在数据目录里。声明式媒体库使用 `password_file`，由自己的密钥管理工具提供文件，见[媒体库](libraries.md#用文件声明媒体库)。
 
-模块安装的 `kikoeru-neo` 默认使用服务的配置和数据目录。账号、备份等命令要以服务用户运行。`--data-dir` 不会取消配置中的 PostgreSQL 地址，操作恢复副本时必须使用[隔离配置](backup-restore.md)。
+模块安装的 `kikoeru-neo` 默认使用服务的配置和数据目录。账号、备份等命令要以服务用户运行。`--data-dir` 不会取消配置中的 PostgreSQL 地址，操作恢复副本时必须使用[隔离配置](backup-restore.md#在隔离环境验证恢复)。
 
 ## PostgreSQL
 

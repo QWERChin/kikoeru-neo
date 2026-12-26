@@ -60,11 +60,11 @@ pub struct RemoteFile {
 
 `RawPath` 是原始字节形式的相对路径，见[数据模型](data-model.md)的设计原则。它在构造时就拒绝绝对路径、空的路径段、`.`、`..` 和 NUL，所以拼到媒体库根目录上不可能跳出去。它不拒绝 `\`，因为很多 Shift_JIS 字符（比如 `ソ`）的第二个字节就是 0x5C。`\` 只在 openlist 后端的边界上拒绝，见下文。`list` 返回的条目带类型：文件、目录、符号链接和其他（设备、管道等）。符号链接照样列出来，让扫描器能写进日志，但不会被跟随或打开。
 
-这些类型在 `neo-storage` crate 里，播放、扫描和三种存储后端都用它，不各自定义。
+这些类型在 `neo-storage` crate 里，播放、扫描和三种存储后端都用它，不各自定义。`LocalStorage` 结构体、异步 `spawn_blocking` 封装与 `Storage` trait 实现统一放在 `crates/neo-storage/src/lib.rs`，Unix（`local.rs`）和 Windows（`local_windows.rs`）只各自提供底层阻塞操作。OpenList 和 WebDAV 后端也共用 `lib.rs` 里的远端路径 UTF-8 与反斜杠检查、文件名补齐和远端文件打开辅助逻辑。
 
-`walk_partial` 中的条目和失败路径都相对于起始目录。每次 `list` 必须完整成功，失败目录的任何条目都不能混入结果，但兄弟目录继续遍历。父目录列出的失败子目录项仍可保留在条目中，它只说明父目录见过这个名字，不能证明子目录已列出。调用方必须排除失败路径本身及其后代，不能把它们当作已见到或缺失。遍历中子目录返回 `NotFound` 表示树在变化，记录为 `Unavailable`，起始目录失败则保留原来的错误分类。原有 `walk` 仍只返回完整树，任何列举失败都会使整个调用失败。
+`walk_partial` 中的条目和失败路径都相对于起始目录。每次目录读取必须完整成功，失败目录的任何条目都不能混入结果，但兄弟目录继续遍历。父目录列出的失败子目录项仍可保留在条目中，它只说明父目录见过这个名字，不能证明子目录已列出。调用方必须排除失败路径本身及其后代，不能把它们当作已见到或缺失。遍历中子目录返回 `NotFound` 表示树在变化，记录为 `Unavailable`，起始目录失败则保留原来的错误分类。原有 `walk` 仍只返回完整树，任何列举失败都会使整个调用失败。
 
-三种后端的部分遍历共用 `list` 边界。OpenList 继续使用客户端的缓存、准入和限流，并按路径排序结果以保持写库顺序。这里不直接使用 `openlist-client::walk_partial_from`，因为它排除所有重名项，而扫描的现有规则保留第一项并记录重复名称。部分遍历保留重复条目供扫描器处理，但同一目录只遍历一次。
+Windows 本地后端、OpenList 和 WebDAV 的部分遍历共用 `lib.rs` 中基于 `list` 的并发遍历逻辑，Unix 本地后端则覆写为单次阻塞调用内的 `walk_partial_blocking`（见下文 `local`），两者遵守相同的完整目录边界和失败隔离语义。OpenList 继续使用客户端的缓存、准入和限流，并按路径排序条目与失败列表以保持写库顺序。这里不直接使用 `openlist-client::walk_partial_from`，因为它排除所有重名项，而扫描的现有规则保留第一项并记录重复名称。部分遍历保留重复条目供扫描器处理，但同一目录只遍历一次。
 
 `NotFound` 和 `Unavailable` 必须分清楚，因为扫描器只把 `NotFound` 当作“确认缺失”的依据。本地目录没挂载、网盘超时、登录失败、分页失败、解析失败、被限流，都是 `Unavailable`。
 
@@ -79,6 +79,7 @@ pub struct RemoteFile {
 - 这两条由内核在打开时保证：所有路径都相对于媒体库根目录的句柄，在 Linux 上用 `openat2` 加 `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS` 打开。macOS 没有 `openat2`，桌面版在那里逐段打开：每一段都相对于上一段已经打开的目录，带 `O_NOFOLLOW`，路径里又没有 `..`，效果相同。Linux 上 `openat2` 返回 `ENOSYS` 时也改用逐段打开。5.6 以前的内核没有这个系统调用，systemd 的 `RestrictSUIDSGID=` 也会让它一律返回 `ENOSYS`，因为 seccomp 看不到它放在结构体里的标志。Windows 没有相对目录句柄的打开，桌面版逐段用 `symlink_metadata` 拒绝符号链接和 junction，打开时不跟随最后一段的重解析点，再用 `GetFinalPathNameByHandleW` 确认这个句柄的真实路径仍在根目录下，所以检查和打开之间换掉目录也会被发现，列目录也从这个句柄读，不再按路径查找。Windows 上交给 ffmpeg 的是文件路径而不是句柄，因为那里没有 `/dev/fd`。ffmpeg 按路径重新打开文件，这一步仍可能被换掉的目录引到媒体库外面。桌面版以媒体库主人的身份运行，能换掉目录的人本来就能读这些文件，所以先记为已知限制。先检查路径再按名字打开是不行的，中间目录可能被换成符号链接。同样的原因，`source` 和 `access` 返回已经打开的文件句柄（`LocalFile`），调用方直接读它，不按路径重新打开。交给 ffmpeg 时，把句柄作为继承的描述符或标准输入传过去，让它打开 `/dev/fd/N`，这样仍然可以 seek。
 - 管道、设备这类特殊文件不会被打开，按 `NotFound` 处理。
 - 列出的条目按文件名的字节顺序排好，所以同一个目录每次列出的顺序都一样。
+- 在 Unix 上，`LocalStorage::walk_partial` 由 `local.rs` 的 `walk_partial_blocking` 在单次 `spawn_blocking` 中完成整棵树的深度优先遍历，沿当前活动路径逐级用 `openat(..., O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC)` 打开子目录并保持不跟随符号链接的约束。栈上只保留当前祖先目录帧，且每当一个父目录的最后一个待遍历子目录打开后便立即释放该父目录的文件描述符，因此即使面对上千个平级子目录的宽目录树，同时打开的文件描述符数量也受限于 `O(depth)`，不会触及 `RLIMIT_NOFILE` 上限。
 - 媒体库根目录本身不存在时（比如外置硬盘没挂上），整个媒体库返回 `Unavailable`，不当作空目录。某个路径不存在时，先确认根目录还在、并且不是空的，再返回 `NotFound`，因为硬盘被拔掉时所有路径会同时消失。根目录是挂载点时，卸载之后留下的是一个空目录，所以空的根目录也按 `Unavailable` 处理，列出根目录时同样如此。代价是一个真的空媒体库第一次扫描会报“没有挂载”，放进第一部作品就好了。权限不足等其他错误都是 `Unavailable`。
 
 ## openlist
@@ -134,7 +135,7 @@ OpenList 媒体库只读。重命名、上传、删除这些写操作以后按�
 - 查单个文件（`stat`）从父目录的列表里找，不调 `fs/get`。列表已经超过 5 秒还找不到时，重新列一次父目录再确认，避免把刚加进来的文件当成不存在。5 秒内的列表直接相信，所以连续查很多不存在的文件最多只多列一次。
 - `fs/list` 默认 `per_page = 0`，一次拿回整个目录。OpenList 每处理一页都会构造完整的目录列表再切片，分页只会增加请求数。如果配置了分页，只有第一页带 `refresh`，否则每一页都会让网盘重新列一次。
 
-错误分类上，只有 OpenList 的消息里带 `object not found` 才算 `NotFound`。存储没挂载（`storage not found`）、登录失败、被限流、分页对不上总数都算 `Unavailable`。和本地媒体库一样，如果媒体库的 `base_path` 本身返回 `NotFound`，或者成功列出但没有任何子项，openlist 存储后端按 `Unavailable` 处理，不把整个库当成空的。空列表的错误消息包含根路径，并提示检查 OpenList 的基础路径是否正确。
+错误分类上，只有 OpenList 的消息里带 `object not found` 才算 `NotFound`。存储没挂载（`storage not found`）、登录失败、被限流、分页对不上总数都算 `Unavailable`。子路径返回 `NotFound` 时先使 `base_path` 的目录缓存失效并重新列出 `base_path`，确认根目录本身仍存在后才报告 `NotFound`。和本地媒体库一样，如果媒体库的 `base_path` 本身返回 `NotFound`，或者在 `list`、`walk`、`walk_partial` 中成功列出根目录但没有任何子项，openlist 存储后端一律按 `Unavailable` 处理，不把整个库当成空的。空列表的错误消息包含根路径，并提示检查 OpenList 的基础路径是否正确。
 
 路径里不允许出现 `\`。OpenList 处理路径时先把 `\` 换成 `/` 再做清理，`a\..\..` 这样的名字会跳出媒体库目录。网盘上名字带 `\` 的文件，列它所在的目录时整个调用失败（`Upstream`），这个目录的列表也不进缓存，扫描器会报告，不会当作缺失。
 
@@ -156,8 +157,8 @@ OpenList 媒体库只读。重命名、上传、删除这些写操作以后按�
 
 ### 列目录
 
-- `list` 发 `PROPFIND`，`Depth: 1`，请求体只要 `resourcetype`、`getcontentlength`、`getlastmodified` 和 `getetag` 四项。不用 `Depth: infinity`，很多服务器关掉了它，开着的也可能一次返回整个网盘。
-- 207 响应里每个 `response` 单独处理：`href` 先做百分号解码，再去掉请求目录本身那一项。必须正好是请求目录的直接子项，否则整个调用失败（`Upstream`）。名字是 `.`、`..`、空的，或者含 `/`、`\`、NUL 时同样失败，和 OpenList 不允许 `\` 的理由一样。`href` 可以是绝对 URL 或者绝对路径，两种都按请求的来源解析。
+- `list` 发 `PROPFIND`，`Depth: 1`，请求体只要 `resourcetype`、`getcontentlength`、`getlastmodified` 和 `getetag` 四项。不用 `Depth: infinity`，很多服务器关掉了它，开着的也可能一次返回整个网盘。构造请求路径（`url_for`）前先转义控制字符和字面 `%`，防止 URL 解析剥离制表符或换行后绕过点段检查。
+- 207 响应体大小上限为 64 MiB，XML 解析器（`crates/webdav-client/src/xml.rs`）限制元素嵌套深度不超过 `MAX_XML_DEPTH = 64` 层，且要求完整的 `<multistatus>` 闭合文档，防止畸形或截断的响应被误读成部分列表。每个 `response` 单独处理，`href_target()` 在任何 URL 规范化折叠 `%2e` 或 `a\..` 之前先检查原始 `href`：拒绝任意 ASCII 控制字符和任意位置的反斜杠 `\`，只接受单斜杠开头的绝对路径（拒绝 `//` 开头的无协议地址）或与请求同源的绝对 URL。解析绝对 URL 时严格按 RFC 3986 在首个 `/`、`?`、`#` 或 `\` 处截断 authority，防止反斜杠前缀路径躲在后续 `/` 之前。去掉查询和片段后按 `/` 拆分各段，严格按 UTF-8 百分号解码并逐段校验非空、非 `.` 与 `..`、不含 `/`、`\` 或 NUL，去掉请求目录本身那一项后必须正好是请求目录的直接子项，否则整个调用失败（`Upstream`）。
 - 每一项取状态为 200 的 `propstat`，404 的 `propstat` 只表示服务器没有这个属性。其他失败状态让整个调用失败，按下文的错误分类处理，不能因为同一项的另一个属性查询成功就忽略失败。`resourcetype` 里有 `collection` 的是目录，其余是文件。大小缺失时记为未知，修改时间按 HTTP 日期解析，解析不了时记为未知。
 - `stat` 发 `Depth: 0` 的 `PROPFIND`。
 

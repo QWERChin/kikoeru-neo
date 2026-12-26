@@ -23,7 +23,7 @@ kikoeru-neo 主要是单用户使用，但保留多用户的能力：一个或�
 
 `sub` 按 JWT 标准写成字符串形式的用户 ID。用户 ID 不复用（见[数据模型](data-model.md)），新建用户的 `token_version` 也从一个随机的 32 位数开始，而不是 0。这样即使某一行以后拿回了旧的 ID（比如把备份导进一个新库），旧账号的 token 也对不上它。
 
-API token 有效期 30 天，媒体 token 6 小时。每次验证都查一次用户表：用户还存在，`ver` 等于当前的 `token_version`，才算有效。改密码（包括服务器上的 `user set-password`）或在设置页点“退出所有设备”时递增 `token_version`，删除用户则因用户行不存在而拒绝验证。这些操作都撤销该用户已签发的 API token 和媒体 token。只退出当前设备不需要服务端参与，前端丢掉自己保存的 token 即可。管理员权限每次从用户表读取，不放进 token。
+API token 有效期 30 天，媒体 token 6 小时。签发时（`Tokens::issue`）使用饱和算术计算到期秒数（`now.saturating_add(ttl)`）和响应里的毫秒时间戳（转成 `i64` 后做 `saturating_mul(1000)`），即使系统时钟异常也不会发生整数溢出。每次验证都查一次用户表：用户还存在，`ver` 等于当前的 `token_version`，才算有效。改密码（包括服务器上的 `user set-password`）或在设置页点“退出所有设备”时递增 `token_version`，删除用户则因用户行不存在而拒绝验证。这些操作都撤销该用户已签发的 API token 和媒体 token。只退出当前设备不需要服务端参与，前端丢掉自己保存的 token 即可。管理员权限每次从用户表读取，不放进 token。
 
 签名密钥在首次启动时随机生成，存在数据目录下权限为 `0600` 的 `secrets/jwt.key` 文件里，不写进配置文件，也不在构建时生成。旧 kikoeru 的 jwt 密钥不复用，切换之后需要重新登录一次。
 
@@ -69,6 +69,6 @@ audio 和 video 元素不能带 `Authorization` 头，所以媒体接口另外�
 
 它不能访问其他任何接口，也不能用来换新的 API token。
 
-封面另外从 cookie 里读媒体 token，其他接口不读这些 cookie。`<img>` 的地址里带着 token 时，token 每 6 小时一换，所有封面的地址跟着变，浏览器缓存的封面就全部作废，要重新下载。前端拿到媒体 token 时同时写这个 cookie（`Path=/api/works`、`SameSite=Strict`），退出时删掉，封面地址不再带 token。HTTPS 下的 cookie 叫 `__Secure-kikoeru-media` 并带 `Secure`，纯 HTTP 下叫 `kikoeru-media`。HTTPS 写下的 `Secure` cookie 不能被同一主机的 HTTP 页面覆盖，共用一个名字时，先用 HTTPS 登录过的浏览器在 HTTP 下就写不进自己的 token。浏览器禁用 cookie 时，以及加载失败、换过 token 后的那一次重试，封面地址仍然带 token，所以 cookie 出了任何问题，封面也只是多请求一次，不会加载不出来。封面地址不带 token，谁都猜得到，所以封面不让浏览器不经确认就从缓存里拿：回答是 `private, no-cache` 加 `ETag`，每次显示都带着 cookie 确认，没变时只回 304。退出登录后 cookie 被删掉，同一个浏览器里的人再打开缓存过的封面地址只会得到 401。HTTPS 下退出时两个 cookie 都删，因为 HTTP 的那个也会随 HTTPS 请求发出。HTTP 下退出删不到 `Secure` 的那个，它留到过期（最多 6 小时），但只会随 HTTPS 请求发出，所以只有同一台主机 HTTP 和 HTTPS 混着用的浏览器会碰到。两个 cookie 都在时，每个先查用户表确认没有被吊销，再试下一个，所以一个被吊销的旧 token 不会挡住另一个有效的。cookie 里就是同一个媒体 token，过期、退出所有设备和改密码照样让它失效。`SameSite=Strict` 让别的网站引用封面时浏览器不带这个 cookie，封面接口又只读不写，所以它不带来跨站请求的问题。它不设 `HttpOnly`，因为前端要在退出时删掉它，而同一个 token 本来就存在 `localStorage` 里。
+封面另外从 cookie 里读媒体 token，其他接口不读这些 cookie。`<img>` 的地址里带着 token 时，token 每 6 小时一换，所有封面的地址跟着变，浏览器缓存的封面就全部作废，要重新下载。前端拿到媒体 token 时同时写这个 cookie（`Path=/api/works`、`SameSite=Strict`），退出时删掉，封面地址不再带 token。HTTPS 下的 cookie 叫 `__Secure-kikoeru-media` 并带 `Secure`，纯 HTTP 下叫 `kikoeru-media`。HTTPS 写下的 `Secure` cookie 不能被同一主机的 HTTP 页面覆盖，共用一个名字时，先用 HTTPS 登录过的浏览器在 HTTP 下就写不进自己的 token。浏览器禁用 cookie 时，以及加载失败、换过 token 后的那一次重试，封面地址仍然带 token，所以 cookie 出了任何问题，封面也只是多请求一次，不会加载不出来。封面地址不带 token，谁都猜得到，所以封面不让浏览器不经确认就从缓存里拿：回答是 `private, no-cache` 加 `ETag`，每次显示都带着 cookie 确认，没变时只回 304。退出登录后 cookie 被删掉，同一个浏览器里的人再打开缓存过的封面地址只会得到 401。HTTPS 下退出时两个 cookie 都删，因为 HTTP 的那个也会随 HTTPS 请求发出。HTTP 下退出删不到 `Secure` 的那个，它留到过期（最多 6 小时），但只会随 HTTPS 请求发出，所以只有同一台主机 HTTP 和 HTTPS 混着用的浏览器会碰到。两个 cookie 都在时，后端先检查 `__Secure-kikoeru-media` 再检查 `kikoeru-media`。为了避免请求携带大量重复或伪造 cookie 放大 JWT 验签和数据库查询开销，`CoverUser` 对每个 cookie 名称最多只取前 2 个非空值（最多 4 个候选）并先去重，再逐个验签并查用户表确认没有被吊销，所以一个被吊销的旧 token 不会挡住另一个有效的。cookie 里就是同一个媒体 token，过期、退出所有设备和改密码照样让它失效。`SameSite=Strict` 让别的网站引用封面时浏览器不带这个 cookie，封面接口又只读不写，所以它不带来跨站请求的问题。它不设 `HttpOnly`，因为前端要在退出时删掉它，而同一个 token 本来就存在 `localStorage` 里。
 
 媒体 token 过期时，播放器在下一次请求失败后先记下当前位置，换一个新的媒体 token，再从同一位置继续，最多重试 2 次。访问日志在写入前去掉 `token` 参数，反向代理的日志也要做同样的配置（见[安全与网络](https://github.com/QWERChin/kikoeru-neo/blob/main/docs/zh-CN/security.md)）。后端代理网盘时，不会把 kikoeru 的 token 转发给上游。

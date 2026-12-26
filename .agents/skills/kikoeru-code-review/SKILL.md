@@ -85,5 +85,6 @@ condition. A clean report does not replace tests or prove correctness.
 - A new lens needs its file, activation rules in `scripts/build_prompt.sh`
   and an entry in the `lens` enum of `schema.json`.
 - Each component needs a `Lenses:` line for deterministic prompt selection.
-- `tests/codex-review.bats` tests the launcher with a fake CLI. Run the
-  flake's `codex-review` check after changing the tool.
+- `tests/codex-review.bats` tests the launcher with a fake CLI. Run
+  `nix build .#checks.x86_64-linux.codex-review --no-link` after changing
+  the tool.

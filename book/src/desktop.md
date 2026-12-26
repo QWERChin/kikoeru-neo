@@ -136,10 +136,10 @@ impl Server {
 
 - 命令失败时 `invoke` 抛出一个中文的错误字符串，页面直接显示它。三个导入命令例外：它们抛出 `ImportFailure`，即 `{ code, message }`。`code` 是[接口合同](contract.md)“导入的错误码”里的一个，页面按它写中文提示，外壳自己的错误（比如没先选文件夹、已经不在本机模式）是 `other`。`message` 是完整的原因，导入库给的部分是英文，页面放在提示下面。`import_run` 在 `refusal` 不为空时以 `would_refuse` 失败，`message` 每行一条理由。
 - 模式、媒体控制和歌词的类型定义在 `neo-core::dto`（`DesktopState`、`DesktopMode`、`MediaControl`、`LyricsLines`），外壳直接用它们，前端用 `neo-typegen` 生成的 TypeScript 类型，和 API 类型一样不手写。导入命令的类型也在 `neo-core::dto`（`ImportDiscovered`、`ImportPreview`、`ImportResult`、`ImportFailure` 和它们用到的类型），外壳把导入库的报告转成它们，只留页面要显示的部分。完整的报告仍然是 `import-report.json` 的结构，只在命令行的 `--json` 里输出。
-- `use_local` 第一次调用时建本机管理员：随机密码存进系统钥匙串，然后启动后端，签发会话 token，在页面加载前写进 `localStorage` 的 `kikoeru-neo.token`（前端读 token 的同一个键）。初始化脚本先比对 `location.origin`，只在本机后端的页面里写，跳到别的地址时不会带过去。以后每次启动都签一个新的。外壳运行期间每天再签一个新的写进页面的 `localStorage`，初始化脚本只在已存的 token 比自己的更早过期时才覆盖，所以刷新页面不会换回旧 token。前端在本机模式下收到 401 时，先重新读一次 `localStorage` 里的 token，和内存里的不同就换上重试，相同才去登录页。
-- `use_server` 只接受 `http` 和 `https` 地址，先请求一次 `/api/health` 确认是 kikoeru-neo 服务器再保存。这个请求被重定向时，只接受同一主机且不从 `https` 降级到 `http` 的跳转（比如从 `http` 换成 `https`），保存和固定的是重定向后的地址。启动时也先这样检查一次保存的服务器，连不上就回到选择页并给出原因。远程页面自己登录，外壳不给它注入 token。
-- 远程页面只能调 `media_state`、`switch_mode`、`lyrics_toggle`、`lyrics_lines` 和拖动自己的窗口，拿不到文件系统、对话框、执行命令和其他命令。`switch_mode` 最多让服务器把窗口送回选择页，读不到也改不了本机的任何东西，而连错服务器或者忘了密码的用户停在登录页上，需要一个不靠托盘菜单的出口。
-- macOS 上窗口用 Tauri 的 Overlay 标题栏并隐藏标题，页面一直画到窗口顶边，红绿灯浮在侧栏上，和系统自带的应用一样。外壳在每个页面加载前设 `window.__KIKOERU_NEO_TITLE_BAR__ = 'overlay'`，页面据此留出标题栏的高度。页面盖住了真正的标题栏，所以拖动窗口和双击缩放要靠页面上的 `data-tauri-drag-region`。选择页和本机页面有 `core:window:allow-start-dragging` 和 `core:window:allow-internal-toggle-maximize` 两个权限，远程页面只保留 `core:window:allow-start-dragging`，避免不可信服务器通过内置缩放命令操纵始终置顶的 `lyrics` 窗口。Windows 和 Linux 保留系统标题栏，不设这个变量。
+- `use_local` 第一次调用时建本机管理员：随机密码存进系统钥匙串，然后启动后端，签发会话 token，在页面加载前写进 `localStorage` 的 `kikoeru-neo.token`（前端读 token 的同一个键）。初始化脚本（`local::init_script`）与每日续签脚本（`local::renew_script`）都先用 IIFE 精确比对 `location.origin === "http://127.0.0.1:<端口>"`，只在本机后端的来源里写 token，跳到别的地址时不会带过去。以后每次启动都签一个新的。外壳运行期间由 `renew_daily` 每天再签一个新的，并通过 `renew_local_window` 只定向注入当前本机播放窗口的标签（显式排除 `lyrics` 窗口并核对当前窗口 URL 属于回环来源），绝不向打包的 `lyrics` 或选择页（`tauri://localhost`）写入本机管理员 token。初始化脚本只在已存的 token 比自己的更早过期时才覆盖，所以刷新页面不会换回旧 token。前端在本机模式下收到 401 时，先重新读一次 `localStorage` 里的 token，和内存里的不同就换上重试，相同才去登录页。
+- `use_server` 只接受 `http` 和 `https` 地址，先请求一次 `/api/health` 确认是 kikoeru-neo 服务器再保存。`check_server` 挂载逐跳自定义重定向策略（`validate_redirect_hop`），在发出每一跳请求之前就校验目标：拒绝跨主机跳转、拒绝任何从 `https` 降级到 `http` 的跳转（无论起点是 `https` 还是前一跳由 `http` 升级到 `https`）、拒绝非 `http`/`https` 协议、拒绝带用户认证信息（userinfo）的地址，并将最大跳数限制在 10 跳，避免借中间跳探测第三方主机或剥离 TLS。最终落点也会再次复核，保存和固定的是重定向后的基地址。启动时也先这样检查一次保存的服务器，连不上就回到选择页并给出原因。远程页面自己登录，外壳不给它注入 token。
+- 远程页面只授予 `REMOTE_PERMISSIONS`，只能调 `media_state`、`switch_mode`、`lyrics_toggle`、`lyrics_lines`、事件监听和拖动自己的窗口，拿不到文件系统、对话框、执行命令和其他命令。`switch_mode` 最多让服务器把窗口送回选择页，读不到也改不了本机的任何东西，而连错服务器或者忘了密码的用户停在登录页上，需要一个不靠托盘菜单的出口。
+- macOS 上窗口用 Tauri 的 Overlay 标题栏并隐藏标题，页面一直画到窗口顶边，红绿灯浮在侧栏上，和系统自带的应用一样。外壳在每个页面加载前设 `window.__KIKOERU_NEO_TITLE_BAR__ = 'overlay'`，页面据此留出标题栏的高度。页面盖住了真正的标题栏，所以拖动窗口和双击缩放要靠页面上的 `data-tauri-drag-region`。选择页和本机页面（`LOCAL_PERMISSIONS`）同时拥有 `core:window:allow-start-dragging` 和 `core:window:allow-internal-toggle-maximize` 两个权限，远程页面（`REMOTE_PERMISSIONS`）刻意省略 `core:window:allow-internal-toggle-maximize`，同时 `lyrics` 窗口自身设了 `.maximizable(false)` 和 `.resizable(false)`，避免不可信服务器通过接受任意窗口标签的内置缩放命令操纵始终置顶的 `lyrics` 窗口。Windows 和 Linux 保留系统标题栏，不设这个变量。
 - 窗口不会离开它打开时的来源：选择页只留在打包的页面里，本机页面只留在本机后端的那个端口，远程页面只留在那个服务器。跳到别的来源的导航会被拦下，所以页面没法把窗口带到另一个仍然有权限的来源。本机页面和远程页面的 capability 只写当次打开的那个窗口的标签，标签不会重复使用。Tauri 不会撤销已经加上的 capability，如果写成所有 `main-*` 窗口，之后在同一来源打开的远程窗口（比如服务器地址恰好是之前本机后端用过的端口）也会拿到本机页面的命令。
 - 模式和服务器地址存在系统的应用配置目录下的 `desktop.json`，不和数据目录放在一起，因为连接服务器模式没有数据目录。
 - 同一个用户只运行一个外壳进程，再次打开只会把已有的窗口显示出来，因为两个本机后端会争用同一个数据目录。
@@ -170,25 +170,31 @@ impl Server {
 
 ## 构建和发布
 
-Linux 版由 flake 构建：`nix build .#desktop`。它在自己的 Cargo workspace 里（`desktop/src-tauri`），所以服务端的构建和测试不会编译 Tauri 和 WebKitGTK。包里带上了 WebKitGTK 播放音视频要用的 GStreamer 插件和托盘需要的 libayatana-appindicator。包装脚本还把 nixpkgs 的 `ffmpeg-headless` 放进 PATH，本机模式的后端按名字找到它，用户不用另外装 ffmpeg。GStreamer 的 libav 插件本来就依赖 `ffmpeg-headless` 的库，所以只多出两个可执行文件，不到 1 MiB。这里不用服务端的精简版，因为那会再带进一份不同的库。`nix flake check` 还会对 Windows 目标跑一遍外壳的 `cargo check`。
+Linux 版由 flake 构建：`nix build .#desktop`。它在自己的 Cargo workspace 里（`desktop/src-tauri`），所以服务端的构建和测试不会编译 Tauri 和 WebKitGTK。`x86_64-linux` 上的构建同时运行桌面 crate 的全部 Rust 单元与 `proptest` 属性测试（涵盖歌词窗口生命周期、模式切换清除、本机 token 来源隔离、逐跳重定向校验，以及 `desktop/src-tauri/Cargo.lock` 与根 workspace 共享同一 `sqlx` 提交和 `libsqlite3-sys >= 0.39.1` 的独立检查）和 `cargo clippy --all-targets -- -D warnings`。包里带上了 WebKitGTK 播放音视频要用的 GStreamer 插件和托盘需要的 libayatana-appindicator。包装脚本还把 nixpkgs 的 `ffmpeg-headless` 放进 PATH，本机模式的后端按名字找到它，用户不用另外装 ffmpeg。GStreamer 的 libav 插件本来就依赖 `ffmpeg-headless` 的库，所以只多出两个可执行文件，不到 1 MiB。这里不用服务端的精简版，因为那会再带进一份不同的库。`nix flake check` 还会通过 `desktop-windows` 对 Windows 目标跑一遍外壳的 `cargo check`。
 
-macOS 和 Windows 的安装包由 GitHub Actions 的 `Desktop` 工作流（`.github/workflows/desktop.yml`）构建，在推送 `v*` 标签时运行，也可以在 Actions 页面手动运行。它不在 pull request 上跑，因为安装包只在发布时需要，平常的改动由 CI 里的 `desktop` 和 `desktop-windows` 检查覆盖。
+macOS 和 Windows 的安装包由 GitHub Actions 的 `Desktop` 工作流（`.github/workflows/desktop.yml`）构建，在推送 `v*` 标签时运行，也可以在 Actions 页面手动运行（支持 `e2e_only` 仅运行 WebView2 端到端测试）。它不在 pull request 上跑，因为安装包只在发布时需要，平常的改动由 CI 里的 `desktop` 和 `desktop-windows` 检查覆盖。
 
 - 前端先在 GitHub 托管的 Ubuntu runner 上用 `nix build .#web` 构建，所以安装包里的前端和字幕回退字体与服务器版完全相同。
 - macOS 只出 Apple Silicon（`aarch64-apple-darwin`）的 `.app` 和 `.dmg`，Windows 出 NSIS 安装包。Intel Mac 要再构建一次，还要另一份 ffmpeg，先不做。
-- ffmpeg 和 ffprobe 由 `scripts/desktop/fetch-ffmpeg.sh` 下载，地址固定到版本，并核对 sha256，文件变了构建就失败。macOS 用 Martin Riedl 的静态构建，Windows 用 Gyan Doshi 的 essentials 构建，两者都是 GPL v3。它们作为 Tauri 的 `externalBin` 装在主程序旁边，外壳在那里找到它们，见上面的“ffmpeg”。
+- ffmpeg 和 ffprobe 由 `scripts/desktop/fetch-ffmpeg.sh` 下载，当前固定到 9.0.2 版本并核对 sha256，文件变了构建就失败。macOS 用 Martin Riedl 的静态构建，Windows 用 Gyan Doshi 的 essentials 构建，两者都是 GPL v3。它们作为 Tauri 的 `externalBin` 装在主程序旁边，外壳在那里找到它们，见上面的“ffmpeg”。
 - 安装包里的 `licenses/` 有 `FFMPEG.txt`（来源、源码地址和 GPL v3 全文）和 kikoeru-neo 自己的许可证。macOS 上在 `.app/Contents/Resources/licenses`，Windows 上在安装目录下。
 - 这些只在发布时需要的设置放在 `desktop/src-tauri/tauri.bundle.conf.json`，构建时用 `--config` 合并进去。`nix build .#desktop` 和平时的 `cargo build` 不读它，所以不需要先下载 ffmpeg。
-- 每个平台构建完都跑一次冒烟测试：直接运行 `.app` 里的程序，Windows 上先静默安装再运行装好的程序，参数是 `--smoke <报告文件> [<媒体库>]`。它不开窗口，运行打包的 `ffmpeg -version` 和 `ffprobe -version`，用它们启动进程内后端，再请求 `/api/health` 和首页。给了媒体库时还会扫描它并准备每条轨道，见[测试与验证](testing.md)的“桌面版验证”。结果写进报告文件，退出码表示成败。
+- 每个平台构建完都跑一次冒烟测试：直接运行 `.app` 里的程序，Windows 上先静默安装再运行装好的程序，参数是 `--smoke <报告文件> [<媒体库>]`。它不开窗口，运行打包的 `ffmpeg -version` 和 `ffprobe -version`，用它们启动进程内后端，再请求 `/api/health` 和首页。给了媒体库时还会扫描它并准备每条轨道，见[测试与验证](testing.md)的“桌面版验证”。结果写进报告文件，退出码表示成败。macOS 还会额外以本机模式实际启动 `.app` 窗口，从外部验证进程内服务的 `/api/health` 和 `/api/version`。
 安装包使用的签名配置、获取方法与自动更新限制见[桌面应用指南](https://github.com/QWERChin/kikoeru-neo/blob/main/docs/zh-CN/desktop.md)。工作流产物不等同于已发布到 Releases 的安装包。
 
 ## 桌面歌词
 
-桌面歌词是一个透明、无边框、永远置顶、不在任务栏出现的窗口，宽 960、高 160 逻辑像素，打开时放在主屏幕水平居中、离底边 120 像素的地方，避开 Windows 任务栏和 macOS 的程序坞。窗口里只有两行带深色描边的字：上面一行是当前这句，左对齐，颜色可以换；下面一行是下一句，右对齐。两句之间上面一行留着刚说完的那句并变淡，没有字幕时显示曲目名。
+桌面歌词是一个透明、无边框、永远置顶、不可缩放、不可最大化且不在任务栏出现的窗口，宽 960、高 160 逻辑像素，打开时放在主屏幕水平居中、离底边 120 像素的地方，避开 Windows 任务栏和 macOS 的程序坞。窗口里只有两行带深色描边的字：上面一行是当前这句，左对齐，颜色可以换，下面一行是下一句，右对齐。两句之间上面一行留着刚说完的那句并变淡，没有字幕时显示曲目名。
 
-鼠标移上去时窗口出现半透明的底色和一排按钮：上一轨、播放或暂停、下一轨、缩小和放大字号、换颜色、锁定、关闭。按住文字可以拖动窗口。字号（28 到 52 像素，第二行是四分之三）和颜色存在这个窗口自己的 `localStorage` 里，键是 `kikoeru-neo.desktop-lyrics`。锁定调 `lyrics_lock`，外壳对窗口设 `set_ignore_cursor_events`，之后点击会穿过歌词落到下面的窗口上，所以锁定的窗口没法再点，只能用托盘菜单的“解锁桌面歌词”解锁。关闭会销毁窗口，下次打开时是未锁定的。切换模式时外壳关掉所有其他窗口，歌词窗口也一起关掉，记下的字幕也清空，免得从选择页打开歌词窗口时显示已经没在播放的曲目。歌词窗口一打开就监听 `lyrics-lines`，监听登记好之后才调 `lyrics_now`，中间发来的事件比这个回答新，以事件为准。
+鼠标移上去时窗口出现半透明的底色和一排按钮：上一轨、播放或暂停、下一轨、缩小和放大字号、换颜色、锁定、关闭。按住文字可以拖动窗口。字号（28 到 52 像素，第二行是四分之三）和颜色存在这个窗口自己的 `localStorage` 里，键是 `kikoeru-neo.desktop-lyrics`。锁定调 `lyrics_lock`，外壳对窗口设 `set_ignore_cursor_events`，之后点击会穿过歌词落到下面的窗口上，所以锁定的窗口没法再点，只能用托盘菜单的“解锁桌面歌词”解锁。关闭会销毁窗口，下次打开时是未锁定的。
 
-Windows 上在同步命令或事件循环自己的回调里创建 WebView 会死锁，所以 `lyrics_toggle` 是异步命令，托盘菜单的“桌面歌词”也放到异步任务里去开窗口。macOS 上点程序坞图标时，只要主窗口被隐藏就把它显示出来，不看有没有别的可见窗口，因为歌词窗口可能是唯一可见的那个。
+外壳在 `desktop/src-tauri/src/lyrics.rs` 中用三项机制保证歌词窗口并发安全：
+
+- **无锁窗口 API 的生命周期状态机（`ToggleState`）**：`Lyrics.toggling` 管理 `WindowPhase`（`Closed`、`Opening`、`Open`、`Destroying`、`Reopening`）和单调递增的代次与重开票号，并在调用 Tauri 的 `open()` 或 `window.destroy()` 之前先释放锁，避免与系统事件循环上的 `WindowEvent::Destroyed`（`on_destroyed`）形成 AB-BA 或重入死锁。处于 `Opening`、`Destroying` 或 `Reopening` 期间再次触发开关只会翻转 `desired_open`，使任意奇偶次连续开关最终收敛到正确的开或关状态。若打开期间目标被翻成关闭，`finish_open_ok` 会在锁外销毁刚建好的窗口，打开或销毁失败则分别由 `finish_open_err`、`finish_destroy_err` 回滚状态，`on_destroyed` 需要重开时通过 `tauri::async_runtime::spawn` 在事件循环外启动。模式切换通过 `lyrics::close`（`plan_close_for_switch`）同步关闭歌词窗口并取消待执行重开。
+- **活跃窗口校验（`active_window`）**：`LinesState` 同时记录唯一获准发送歌词的播放窗口标签 `active_window` 和最新字幕 `lines`。切换窗口时，`open_window` 在销毁旧窗口之前就先调用 `lyrics::activate`（本机或远程播放窗口）或 `lyrics::forget`（回到选择页），清空旧字幕并撤销旧窗口资格，垂死的旧 WebView 迟到发来的 `lyrics_lines` 会被直接忽略。
+- **串行化事件发送（`emitting`）**：`Lyrics.emitting` 互斥锁包住写入 `lines` 与 `emit_to(LABEL, "lyrics-lines", ...)`（以及 `activate`、`forget`），锁顺序固定为 `emitting` 在 `lines` 之前且绝不与 `toggling` 交叉，保证到达歌词窗口的事件顺序严格匹配存储顺序，同时不阻塞 `lyrics_now` 读取。歌词窗口一打开就先登记 `lyrics-lines` 监听再调 `lyrics_now`，中间到达的事件比初始返回更新时以事件为准。
+
+Windows 上在同步命令或事件循环自己的回调里创建 WebView 会死锁，所以 `lyrics_toggle` 是异步命令，托盘菜单的“桌面歌词”与销毁后的自动重开也都放到异步任务里去开窗口。macOS 上点程序坞图标时，只要主窗口被隐藏就把它显示出来，不看有没有别的可见窗口，因为歌词窗口可能是唯一可见的那个。
 
 透明窗口在 macOS 上要用 WKWebView 的私有接口，所以 `tauri.conf.json` 设了 `macOSPrivateApi`，`tauri` crate 开了 `macos-private-api`。这样的应用不能上架 Mac App Store，项目本来也不上架。歌词窗口只拿到 `capabilities/lyrics.json` 里列出的权限：读字幕、锁定、发播放控制、开关自己、拖动自己和收事件，没有远程地址，所以服务器的页面拿不到这些权限。
 

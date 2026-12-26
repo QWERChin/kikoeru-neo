@@ -74,6 +74,8 @@ Libraries added through the interface are stored in the database. Changes take e
 
 The administrator's Network proxy setting (“网络代理”) is also stored in the database and takes effect immediately. It is not a TOML option. It applies to DLsite, asmr.one and hvdb requests, not OpenList or WebDAV media. The proxy must be reachable from the backend machine, or from your computer in desktop local mode. See [Security and networking](security.md) for credential and transport limits.
 
+Per-user settings in Settings → Appearance (“外观”) and Playback (“播放”) — including accent color (“强调色”), works per page (“每页作品数”: 20, 40, 60 or 100, default 40), loudness normalization (“音量均衡”) and skip intervals — are stored per account in the database and follow you across devices. Theme (“主题”) and floating subtitle placement stay per browser in local storage.
+
 ## NixOS module options
 
 These options are under `services.kikoeru-neo`:

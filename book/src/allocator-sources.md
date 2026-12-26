@@ -4,9 +4,9 @@
 
 ## 比较的版本
 
-`tikv-jemallocator 0.7.0` 依赖 `tikv-jemalloc-sys 0.7`。当前未撤回的 sys 发布版是 `0.7.1+5.3.1-0-g81034ce1f1373e37dc865038e1bc8eeecf559ce8`，内置 jemalloc 5.3.1。crate 默认编译后台线程支持，但默认不启动后台线程，也不启用 `stats`。启用统计的诊断构建应单独标记，不能称为完全默认构建。[crate 功能定义](https://docs.rs/crate/tikv-jemallocator/0.7.0/source/Cargo.toml.orig)、[sys 版本与功能](https://docs.rs/crate/tikv-jemalloc-sys/0.7.1%2B5.3.1-0-g81034ce1f1373e37dc865038e1bc8eeecf559ce8)
+`tikv-jemallocator 0.7.0` 依赖 `tikv-jemalloc-sys 0.7`。当前仓库 `Cargo.lock` 锁定的 sys 发布版是 `0.7.1+5.3.1-0-g81034ce1f1373e37dc865038e1bc8eeecf559ce8`，内置 jemalloc 5.3.1，由 `neo-server` 的可选特性 `jemalloc` 引入并仅在 `neo-server-static` 构建中启用。crate 默认编译后台线程支持，但默认不启动后台线程，也不启用 `stats`。启用统计的诊断构建应单独标记，不能称为完全默认构建。[crate 功能定义](https://docs.rs/crate/tikv-jemallocator/0.7.0/source/Cargo.toml.orig)、[sys 版本与功能](https://docs.rs/crate/tikv-jemalloc-sys/0.7.1%2B5.3.1-0-g81034ce1f1373e37dc865038e1bc8eeecf559ce8)
 
-`mimalloc 0.1.52` 配合 `libmimalloc-sys 0.1.49` 时，默认已经是 mimalloc v3，显式启用 `v2` 才使用 v2。发布包分别内置 v3.3.2 和 v2.3.2。因此比较表必须写出实际版本和功能，不能继续把当前 crate 的默认值称为 v2。[crate 功能定义](https://docs.rs/crate/mimalloc/0.1.52/source/Cargo.toml.orig)、[发布包源码](https://docs.rs/crate/libmimalloc-sys/0.1.49/source/)、[v2 版本头](https://github.com/microsoft/mimalloc/blob/v2.3.2/include/mimalloc.h)、[v3 版本头](https://github.com/microsoft/mimalloc/blob/v3.3.2/include/mimalloc.h)
+`mimalloc 0.1.52` 配合 `libmimalloc-sys 0.1.49` 时，默认已经是 mimalloc v3，显式启用 `v2` 才使用 v2。发布包分别内置 v3.3.2 和 v2.3.2。因此比较表必须写出实际版本和功能，不能继续把当前 crate 的默认值称为 v2。实测淘汰 mimalloc 后，这两个 crate 已不再列入仓库依赖，这里仅保留对比实验的版本记录。[crate 功能定义](https://docs.rs/crate/mimalloc/0.1.52/source/Cargo.toml.orig)、[发布包源码](https://docs.rs/crate/libmimalloc-sys/0.1.49/source/)、[v2 版本头](https://github.com/microsoft/mimalloc/blob/v2.3.2/include/mimalloc.h)、[v3 版本头](https://github.com/microsoft/mimalloc/blob/v3.3.2/include/mimalloc.h)
 
 ## 统计与回收
 
@@ -26,13 +26,13 @@ mimalloc 的 Unix 初始化通过 `sysconf(_SC_PAGESIZE)` 取得运行系统页�
 
 Linux 上的 mimalloc Rust 绑定使用 `cc` 编译内置的 C 文件，不要求 CMake。jemalloc 绑定运行发布包附带的 configure 和 make，需要目标 C 工具链、shell、make 及常用构建工具。直接从未打包的 jemalloc 开发源码构建还涉及 autoconf。交叉编译时两者都需要正确的目标工具链。[mimalloc 构建脚本](https://github.com/purpleprotocol/mimalloc_rust/blob/abcd2be6171e89190f8087fcaccf001d8bd5bc96/libmimalloc-sys/build.rs)、[jemalloc 绑定构建脚本](https://docs.rs/crate/tikv-jemalloc-sys/0.7.1%2B5.3.1-0-g81034ce1f1373e37dc865038e1bc8eeecf559ce8/source/build.rs)、[jemalloc 构建说明](https://github.com/jemalloc/jemalloc/blob/5.3.1/INSTALL.md)
 
-本次 Nix 开发构建复现了 jemalloc 的 configure 探测失败。探测使用 `-Werror`，而 glibc 的 fortify 头文件在 `-O0` 下报警，最终表现为无法确定 `strerror_r` 的返回类型。同一个 C 探测在 `-O1` 下通过，因此 workspace 只为 `tikv-jemalloc-sys` 的 dev profile 设置 `opt-level = 1`，保留强化检查。这个设置不改变本次测量的 release profile。
+本次 Nix 开发构建复现了 jemalloc 的 configure 探测失败。探测使用 `-Werror`，而 glibc 的 fortify 头文件在 `-O0` 下报警，最终表现为无法确定 `strerror_r` 的返回类型。同一个 C 探测在 `-O1` 下通过，因此 workspace 只为 `tikv-jemalloc-sys` 的 dev profile 设置 `opt-level = 1`，保留强化检查。这个设置不改变本次测量的 release profile，并由 `crates/neo-server/tests/proptest_bugs.rs` 持续校验不会退回 `-O0`（同时校验 `neo-server` 不自依赖，避免开发依赖意外改变 `--features neo-server/jemalloc` 解析）。
 
 核查时两个 Rust 包装仓库和两个 C 上游都未归档，不能沿用“jemalloc 已停止维护”的旧判断。jemalloc 上游已发布 5.4.0，而此处的 crate 仍内置 5.3.1。mimalloc 上游推荐 v3.6.0，并把 v2.5.2 列为继续接收修复的旧稳定分支，而 Rust crate 内置版本更早。选择任一绑定都需要跟踪其内置 C 版本与上游修复的差距，不能只看 Rust crate 是否更新。[jemalloc 发布记录](https://github.com/jemalloc/jemalloc/releases/tag/5.4.0)、[TiKV 包装层发布记录](https://github.com/tikv/jemallocator/releases/tag/0.7.0)、[mimalloc 版本策略](https://github.com/microsoft/mimalloc#versions)、[mimalloc Rust 包装层](https://github.com/purpleprotocol/mimalloc_rust)
 
 ## 采样边界
 
-项目的 SQLite 写池最多一个连接，读池最多四个，没有覆盖 SQLx 的连接寿命参数。SQLx 0.9.0 默认在连接空闲十分钟或存活三十分钟后关闭连接，每个 SQLite 连接又有独立工作线程。因此，三十分钟附近的 RSS、线程数和文件描述符同时下降，可能来自连接退休和重建，不能直接归因于同一时间附近的扫描或分配器回收。这个解释需要连接关闭事件才能进一步确认。比较各变体时保留相同池设置，并同时看原始曲线和冷却阶段，而不是只比较跨越跳变的回归斜率。[池默认值](https://github.com/launchbadge/sqlx/blob/v0.9.0/sqlx-core/src/pool/options.rs)、[连接归还](https://github.com/launchbadge/sqlx/blob/v0.9.0/sqlx-core/src/pool/connection.rs)、[SQLite 工作线程](https://github.com/launchbadge/sqlx/blob/v0.9.0/sqlx-sqlite/src/connection/worker.rs)
+项目的 SQLite 写池最多一个连接，读池最多四个，每个连接额外设置了 8 MiB 页缓存上限（`PRAGMA cache_size = -8192`）与内存临时 B-tree（`PRAGMA temp_store = MEMORY`），没有覆盖 SQLx 的连接寿命参数。SQLx 0.9.0（当前固定在上游提交 `ae659a0ca4e5e6708e589abc216f734deddb8e29`，捆绑 `libsqlite3-sys 0.39.1`）默认在连接空闲十分钟或存活三十分钟后关闭连接，每个 SQLite 连接又有独立工作线程。因此，三十分钟附近的 RSS、线程数和文件描述符同时下降，可能来自连接退休和重建，不能直接归因于同一时间附近的扫描或分配器回收。这个解释需要连接关闭事件才能进一步确认。比较各变体时保留相同池设置，并同时看原始曲线和冷却阶段，而不是只比较跨越跳变的回归斜率。[池默认值](https://github.com/launchbadge/sqlx/blob/v0.9.0/sqlx-core/src/pool/options.rs)、[连接归还](https://github.com/launchbadge/sqlx/blob/v0.9.0/sqlx-core/src/pool/connection.rs)、[SQLite 工作线程](https://github.com/launchbadge/sqlx/blob/v0.9.0/sqlx-sqlite/src/connection/worker.rs)
 
 `/proc/status` 的 `VmHWM` 也不是精确的单调计数。Linux 7.0 输出时会比较已保存高水位和当前 RSS 的求和结果，但保存高水位使用的是更快的近似计数。当前 RSS 回落后，显示的 `VmHWM` 因此也可能降低。报告分别保留所有样本的最大 RSS 和最大 `VmHWM`，不只读取结束时的高水位。三十秒采样仍可能漏掉瞬时峰值。[状态输出](https://github.com/torvalds/linux/blob/v7.0/fs/proc/task_mmu.c)、[RSS 计数与高水位](https://github.com/torvalds/linux/blob/v7.0/include/linux/mm.h)
 

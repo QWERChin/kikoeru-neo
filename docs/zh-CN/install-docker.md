@@ -115,7 +115,7 @@ docker compose ps
 docker compose logs --tail 100 kikoeru-neo
 ```
 
-交互输入密码后应看到 `created admin admin`。等待服务显示 `healthy`，在 Docker 宿主机打开 `http://127.0.0.1:8888`。远程服务器可以使用 [NixOS 安装页中的 SSH 转发方式](install-nixos.md#激活创建管理员打开页面)，或按[安全与网络](security.md)接入反向代理。登录后按[媒体库与扫描](libraries.md)完成首次播放。
+交互输入密码后应看到 `created admin admin`。在 `docker compose up -d` 之前运行 `user create` 会先完成首次建库。如果改为先启动容器再用 `docker compose exec` 创建账号，需先等 `docker compose ps` 显示 `healthy`，让首次启动迁移完成。等待服务显示 `healthy`，在 Docker 宿主机打开 `http://127.0.0.1:8888`。远程服务器可以使用 [NixOS 安装页中的 SSH 转发方式](install-nixos.md#激活创建管理员打开页面)，或按[安全与网络](security.md)接入反向代理。登录后按[媒体库与扫描](libraries.md)完成首次播放。
 
 ## 日常管理
 
@@ -129,7 +129,7 @@ PostgreSQL 可在 `config.toml` 中配置 `database.url`，因为这里已经为
 
 镜像默认设置 `KIKOERU_LISTEN=0.0.0.0:8888`，它优先于配置文件的 `listen`。一般只改 `ports` 的宿主机端口。确实需要改容器端口时，同步修改 `KIKOERU_LISTEN` 和端口映射，镜像的健康检查会跟着环境变量探测。
 
-健康检查每 30 秒请求 `/api/ready`，超时 10 秒，连续失败 3 次判为不健康，初次启动有 120 秒宽限期。若清空 `KIKOERU_LISTEN` 改用文件中的监听地址，必须为健康检查单独给出地址，例如服务在容器内监听 `0.0.0.0:9000` 时：
+健康检查每 30 秒请求 `/api/ready`（初次启动的 120 秒宽限期内每 2 秒探测一次），超时 10 秒，连续失败 3 次判为不健康。若清空 `KIKOERU_LISTEN` 改用文件中的监听地址，必须为健康检查单独给出地址，例如服务在容器内监听 `0.0.0.0:9000` 时：
 
 ```yaml
     environment:

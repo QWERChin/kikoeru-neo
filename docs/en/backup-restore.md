@@ -45,7 +45,7 @@ sudo install -d -o kikoeru-neo -g kikoeru-neo -m 0700 /var/backup/kikoeru-neo
 sudo -u kikoeru-neo kikoeru-neo backup /var/backup/kikoeru-neo/before-upgrade
 ```
 
-SQLite uses `VACUUM INTO` to create a consistent database snapshot including data still in the WAL. Copying only a live `neo.sqlite3` file is not equivalent. PostgreSQL exports to SQLite from a read-only snapshot transaction and requires a source schema matching the program version; no `pg_dump` is needed. The SQLite backup command does not run migrations.
+SQLite uses `VACUUM INTO` to create a consistent database snapshot including data still in the WAL. Copying only a live `neo.sqlite3` file is not equivalent. PostgreSQL exports to SQLite from a read-only snapshot transaction and requires a source schema matching the program version; no `pg_dump` is needed. Across both database and file copies, `backup` holds cross-process locks on `covers/` and `secrets/` so concurrent metadata refreshes or library password updates cannot leave files out of step with the snapshot. The SQLite backup command does not run migrations.
 
 ## Restore to SQLite
 

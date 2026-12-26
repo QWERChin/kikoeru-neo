@@ -33,20 +33,20 @@ nix develop
 
 | 工具 | 版本 | 用途 |
 |---|---|---|
-| Rust（rustc、cargo、rustfmt、clippy） | 1.98 | 后端。rust-analyzer 可选，供编辑器使用。 |
+| Rust（rustc、cargo、rustfmt、clippy） | 1.98.1 | 后端。rust-analyzer 可选，供编辑器使用。 |
 | C 工具链（gcc 或 clang）和 libc 头文件 | 当前版本即可 | Rust 依赖的构建脚本，包括随 SQLx 编译的 SQLite。 |
-| mold | 2.42 | 必需：`.cargo/config.toml` 在 Linux 上用 `-fuse-ld=mold` 链接。 |
-| Node.js | 22 | 前端。 |
-| pnpm | 12.9 | 按 `web/pnpm-lock.yaml` 安装前端依赖。 |
-| ffmpeg 和 ffprobe | 9.0，完整版 | 运行服务端，以及测试时生成合成媒体。测试需要 `libx264`、`aac`、`libmp3lame`、`libvpx-vp9`、`libopus`、`mpeg4`、`flac` 编码器和 lavfi 输入源，发行版的完整 `ffmpeg` 包都带有这些。 |
-| sqlx-cli | 0.9，带 SQLite 和 PostgreSQL 支持 | 修改查询或迁移后运行 `scripts/sqlx-prepare.sh`。 |
-| PostgreSQL | 18 | PostgreSQL 测试和 `sqlx-prepare.sh` 用到的 `initdb`、`pg_ctl`。以普通用户运行。 |
-| Python 3，带 fonttools 和 brotli | 3.14，fonttools 4.63 | `nix/fallback-fonts.py`（生成字幕回退字体）和 `scripts/bench.py`。 |
-| Liberation Sans 与 Noto Sans CJK 字体 | 2.1、2.004 | 嵌入前端的字幕回退字体的来源。 |
+| mold | 2.42.1 | 必需：`.cargo/config.toml` 在 Linux 上用 `-fuse-ld=mold` 链接。 |
+| Node.js | 22.23 | 前端。 |
+| pnpm | 12.9.0 | 按 `web/pnpm-lock.yaml` 安装前端依赖。 |
+| ffmpeg 和 ffprobe | 9.0.1，完整版 | 运行服务端，以及测试时生成合成媒体。测试需要 `libx264`、`aac`、`libmp3lame`、`libvpx-vp9`、`libopus`、`mpeg4`、`flac` 编码器和 lavfi 输入源，发行版的完整 `ffmpeg` 包都带有这些。 |
+| sqlx-cli | 0.9.0，带 SQLite 和 PostgreSQL 支持 | 修改查询或迁移后运行 `scripts/sqlx-prepare.sh`。 |
+| PostgreSQL | 18.6 | PostgreSQL 测试和 `sqlx-prepare.sh` 用到的 `initdb`、`pg_ctl`。以普通用户运行。 |
+| Python 3，带 fonttools 和 brotli | 3.14.7，fonttools 4.63.0 | `nix/fallback-fonts.py`（字幕回退字体）、`scripts/bench.py`、`scripts/soak.py` 和 `scripts/tests/test_bug_properties.py`。 |
+| Liberation Sans 与 Noto Sans CJK 字体 | 2.1.5、2.004 | 嵌入前端的字幕回退字体的来源。 |
 | Playwright 浏览器 | 与 `@playwright/test` 1.63.0 对应的 Chromium 和 Firefox | 浏览器测试。在 `web/` 运行 `pnpm exec playwright install --with-deps chromium firefox` 安装。中文界面还需要系统装有 CJK 字体，截图里才有文字。 |
-| mdBook | 0.5 | 构建设计书。 |
+| mdBook | 0.5.4 | 构建设计书。 |
 
-Linux 桌面应用是 `desktop/` 下单独的 workspace，另外需要 pkg-config、GTK 3、WebKitGTK 4.1、libsoup 3、librsvg、libayatana-appindicator，以及带 base、good、bad、libav 插件的 GStreamer，都要带开发头文件。NixOS 虚拟机检查需要 Nix 和 KVM，没有它们就不能运行。
+Linux 桌面应用是 `desktop/src-tauri/` 下单独的 Cargo workspace，拥有独立的 `Cargo.lock`（其中的 `sqlx` 修订版本需与根目录 `Cargo.toml` 保持一致）。它另外需要 pkg-config、GTK 3、WebKitGTK 4.1、libsoup 3、librsvg、libayatana-appindicator，以及带 base、good、bad、libav 插件的 GStreamer，都要带开发头文件。NixOS 虚拟机检查需要 Nix 和 KVM，没有它们就不能运行。
 
 ## 构建
 
@@ -132,36 +132,95 @@ pnpm dev:mock
 
 ## 运行检查
 
-开发过程中用针对性检查，提交拉取请求前再完整跑一遍。下面的针对性检查在三种环境里都能运行。完整检查需要 Nix，Dev Container 里也有。从仓库根目录运行：
+开发过程中用针对性检查，提交拉取请求前验证改动覆盖的相关检查。下面的针对性检查在三种环境里都能运行。完整的 flake 检查需要 Nix，Dev Container 里也有。从仓库根目录运行：
 
 ```sh
 nix flake check
 nix build .#book --no-link
 ```
 
-`docker` 和 `nixos` 检查会启动 NixOS 虚拟机，需要 `/dev/kvm`，容器里通常没有。没有 Nix 时，跑完针对性检查后由 CI 在拉取请求上运行完整检查。`nix flake check` 构建当前系统定义的检查。以下检查只在 `x86_64-linux` 上定义：`rust-lint`、`rust-test`、`rust-test-pg`、`e2e`、`e2e-mock`、`windows`、`desktop`、`desktop-windows`、`docker` 和 `nixos`。`neo-typegen` 包的测试阶段也只在 x86_64 上运行。ARM64 检查通过不表示具备同等测试覆盖，GitHub CI 运行 x86_64 检查集合。
+`nix flake check` 在 `x86_64-linux` 上定义了 **28 项检查**，在 `aarch64-linux` 上定义了 **16 项检查**。`docker`、`nixos` 和 `systemd` 检查会启动 NixOS 虚拟机，需要 `/dev/kvm`，容器里通常没有。只要拉取请求会触发 GitHub Actions CI（运行全部 `x86_64-linux` flake 检查矩阵，已包含 `docker`、`nixos` 和 `systemd`），就不需要在本地运行 NixOS 虚拟机检查，直接查看 CI 结果即可，只在排查虚拟机失败或验证未触发 CI 的改动时再在本地执行。没有 Nix 时，跑完针对性检查后由 CI 在拉取请求上运行完整检查。
 
-`rust-test` 在嵌入前端的条件下运行根 Rust workspace，桌面外壳属于单独的 workspace。`rust-test-pg` 只在 PostgreSQL 上运行选定的数据库、调度器和扫描测试，不是整个 workspace 的重跑。Windows 交叉检查只证明可编译，不证明运行行为。CI 的路径过滤会跳过纯文档改动，因此仍需在本地构建设计书。
+| 领域 | 检查项（`x86_64-linux` / `aarch64-linux`） | 说明 |
+|---|---|---|
+| 文档、类型与前端 | `book`、`neo-typegen`、`web` | `neo-typegen` 的 TypeScript 合同检查阶段只在 `x86_64-linux` 上运行。 |
+| 服务端构建与 Rust 套件 | `neo-server`，仅限 `x86_64-linux`：`neo-server-static`、`rust-lint`、`rust-test`、`rust-test-pg` | `rust-lint` 检查格式、开启与关闭 `embed-web` 的 Clippy 以及两套 `.sqlx/` 缓存。`rust-test` 在嵌入前端的条件下运行根 workspace 测试。`rust-test-pg` 在 PostgreSQL 18.6 上运行选定的数据库、调度器、扫描、schema 一致性与复制测试。 |
+| 浏览器端到端（Playwright） | 仅限 `x86_64-linux`：`e2e`、`e2e-mock` | `e2e` 针对生产 `neo-server` 二进制运行，`e2e-mock` 针对 `vite dev` 假数据运行界面流程测试。 |
+| 桌面端与 Windows 交叉检查 | 仅限 `x86_64-linux`：`desktop`、`desktop-windows`、`windows` | `desktop` 在 Linux 上构建、测试并检查 `desktop/src-tauri/`。Windows 交叉检查只证明可编译，不证明运行行为。 |
+| NixOS 虚拟机集成测试 | 仅限 `x86_64-linux`（需要 `/dev/kvm`）：`docker`、`nixos`、`systemd` | 分别验证 Docker 镜像与容器迁移、NixOS 模块以及 `packaging/systemd/kikoeru-neo.service`。 |
+| 容器与媒体工具检查 | `docker-image`、`dockerfile`、`docker-rootfs`、`docker-migrate`、`docker-smoke`、`ffmpeg` | 涵盖镜像结构检查、`scripts/docker-smoke.sh` 与 `scripts/docker-migrate.sh` 的 BATS 测试，以及精简版 ffmpeg 验证。 |
+| 发布、审计与审查脚本 | `github-release`、`ghcr-release`、`release-ci-gate`、`pnpm-audit`、`soak`、`codex-review` | 涵盖发布门禁、前端安全审计策略、长稳测试工具和 `.agents/skills/kikoeru-code-review/` 的单元测试、BATS 与 ShellCheck 检查。 |
 
-后端的针对性检查：
+ARM64 检查通过不表示具备同等测试覆盖。GitHub CI（`.github/workflows/ci.yml`）运行全部 28 项 `x86_64-linux` flake 检查，在容器相关输入改动时额外执行容器构建和冒烟任务（`scripts/docker-smoke.sh` 和 `scripts/devcontainer-smoke.sh`）。独立工作流 `.github/workflows/audit.yml` 在锁文件变更及每日定时审计 `Cargo.lock`、`desktop/src-tauri/Cargo.lock` 和 `web/pnpm-lock.yaml`。CI 的路径过滤会跳过纯文档改动（`book/**`、`docs/**`、`AGENTS.md`、`README*.md`、`CONTRIBUTING*.md`），因此仍需在本地运行 `nix build .#book --no-link` 并检查链接。
+
+### 后端与 PostgreSQL 检查
 
 ```sh
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo test --locked -p neo-core --test contract
-cargo test --locked -p neo-server --test api_task_admin
-cargo test --locked -p neo-scanner
+cargo clippy --workspace --all-targets --locked --features neo-server/embed-web -- -D warnings
+cargo test --workspace --locked
 scripts/sqlx-prepare.sh --check
 ```
 
-将 crate 或测试目标换成改动影响的部分。前端检查从 `web/` 目录运行：
+第二条 `clippy` 命令需要先构建好 `web/build`。局部调试时，将 crate 或测试目标换成改动影响的部分：
+
+```sh
+cargo test --locked -p neo-core --test contract
+cargo test --locked -p neo-server --test contract_import
+cargo test --locked -p neo-server --test api_task_admin
+cargo test --locked -p neo-scanner
+```
+
+基于属性的测试与不变量回归套件会随 `cargo test --workspace --locked` 一起运行，也可以直接按目标执行：
+
+```sh
+cargo test --locked -p neo-storage --test proptest_bugs
+cargo test --locked -p neo-scanner --test proptest_bugs --test invariant_meta_fixes --test invariant_tracks_fixes
+cargo test --locked -p neo-server --test proptest_bugs --test invariant_concurrency_fixes --test invariant_data_fixes --test invariant_sec_fixes
+cargo test --locked -p webdav-client --test invariant_webdav_fixes
+```
+
+要在本地运行 PostgreSQL 18.6 测试套件，可以直接运行 `nix build .#checks.x86_64-linux.rust-test-pg --no-link`，也可以以普通用户启动一个临时 PostgreSQL 18.6 实例（通过 Unix socket 使用 `initdb` 和 `pg_ctl`），再执行相同的目标：
+
+```sh
+KIKOERU_TEST_BACKEND=postgres \
+KIKOERU_TEST_PG="postgres:///test_db?host=/tmp/pg-sock&user=postgres" \
+cargo test --workspace --locked \
+  --test db --test legacy_state --test pg_schema --test db_copy \
+  --test tasks --test scan --test metadata --test password_cleanup -- --include-ignored
+```
+
+运行可复现的合成数据后端性能基准测试：
+
+```sh
+cargo run --release --locked -p neo-server --example perf_bench
+```
+
+### 桌面外壳检查
+
+`desktop/src-tauri/` 是独立的 Cargo workspace。先构建 `web/build`，再在 `desktop/src-tauri/` 目录运行：
+
+```sh
+SQLX_OFFLINE=true cargo test --locked
+SQLX_OFFLINE=true cargo clippy --locked --all-targets -- -D warnings
+```
+
+在 `x86_64-linux` 上有 Nix 时，也可以运行 `nix build .#checks.x86_64-linux.desktop --no-link` 和 `nix build .#checks.x86_64-linux.desktop-windows --no-link`。
+
+### 前端检查与基准测试
+
+从 `web/` 目录运行：
 
 ```sh
 pnpm check
 pnpm test
+pnpm exec vitest run -c vitest.bench.config.ts
 pnpm build
 pnpm e2e:mock
 ```
+
+`pnpm check` 会重新生成 API 类型、同步 SvelteKit、运行 `svelte-check` 并对 `src/service-worker` 做类型检查。`pnpm test` 运行 Vitest 单元测试、属性测试和不变量测试（包括 `src/lib/invariant-fixes.test.ts`）。`vitest.bench.config.ts` 运行前端热路径合成基准测试（`src/lib/perf.bench.ts`）。
 
 针对生产服务端的浏览器测试需要嵌入了前端的服务端。用 `nix build .#neo-server` 或按[不用 Nix 构建完整服务端](#不用-nix-构建完整服务端)构建，然后在 `web/` 目录按对应路径运行：
 
@@ -170,7 +229,24 @@ KIKOERU_NEO_BIN=../result/bin/kikoeru-neo pnpm e2e
 KIKOERU_NEO_BIN=../target/release/kikoeru-neo pnpm e2e
 ```
 
-Nix 开发环境和 Dev Container 都提供 Playwright 浏览器。针对性的 Cargo 和 pnpm 检查不能代替最终的 flake 检查。[测试与验证](book/src/testing.md)说明覆盖边界，以及自动化不能代替的设备验证。
+### 脚本、容器与设计书检查
+
+```sh
+python3 scripts/tests/test_bug_properties.py
+nix build .#checks.x86_64-linux.soak --no-link
+nix build .#checks.x86_64-linux.docker-smoke --no-link
+nix build .#checks.x86_64-linux.codex-review --no-link
+nix build .#book --no-link
+```
+
+用 Docker 在本地构建服务端镜像或 Dev Container 镜像后，可以运行与 CI 相同的容器冒烟脚本：
+
+```sh
+bash scripts/docker-smoke.sh kikoeru-neo:ci
+bash scripts/devcontainer-smoke.sh kikoeru-neo-dev:ci
+```
+
+Nix 开发环境和 Dev Container 都提供 Playwright 浏览器。针对性的 Cargo、pnpm 和 Python 检查不能代替最终的 flake 检查。[测试与验证](book/src/testing.md)说明覆盖边界，以及自动化不能代替的设备验证。
 
 ## 保持代码与规格一致
 
@@ -196,4 +272,4 @@ Signed-off-by: Your Name <you@example.com>
 
 向 `main` 提交拉取请求，说明改了什么、为什么改、如何验证，并写明跳过的检查和已知缺口。用户文档在 `docs/en/` 和 `docs/zh-CN/` 中平行维护，页内导航保持同一种语言，两套内容要一致。设计书使用简体中文，代码注释使用英文。
 
-CI 运行时，必须全部通过才能合并，不能绕过失败项。维护者也可能运行 AI 辅助的正确性审查。逐项核实具体触发条件，为确认的缺陷补充修复和回归覆盖，并解释不采纳的结论。贡献者不需要 AI 订阅或维护者的审查环境，合并和发布由维护者执行。
+CI 运行时，必须全部通过才能合并，不能绕过失败项。维护者也可能使用 `.agents/skills/kikoeru-code-review/`（其脚本由 `codex-review` 检查项验证）运行 AI 辅助的正确性审查。逐项核实具体触发条件，为确认的缺陷补充修复和回归覆盖，并解释不采纳的结论。审查结果只是证据，不构成推送、合并、发布或部署的授权。贡献者不需要 AI 订阅或维护者的审查环境，合并和发布由维护者执行。
