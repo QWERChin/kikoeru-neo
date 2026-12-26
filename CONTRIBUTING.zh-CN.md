@@ -132,14 +132,14 @@ pnpm dev:mock
 
 ## 运行检查
 
-开发过程中用针对性检查，提交拉取请求前再完整跑一遍。下面的针对性检查在三种环境里都能运行。完整检查需要 Nix，Dev Container 里也有。从仓库根目录运行：
+开发过程中用针对性检查，提交拉取请求前验证改动覆盖的相关检查。下面的针对性检查在三种环境里都能运行。完整的 flake 检查需要 Nix，Dev Container 里也有。从仓库根目录运行：
 
 ```sh
 nix flake check
 nix build .#book --no-link
 ```
 
-`nix flake check` 在 `x86_64-linux` 上定义了 **28 项检查**，在 `aarch64-linux` 上定义了 **16 项检查**。`docker`、`nixos` 和 `systemd` 检查会启动 NixOS 虚拟机，需要 `/dev/kvm`，容器里通常没有。没有 Nix 时，跑完针对性检查后由 CI 在拉取请求上运行完整检查。
+`nix flake check` 在 `x86_64-linux` 上定义了 **28 项检查**，在 `aarch64-linux` 上定义了 **16 项检查**。`docker`、`nixos` 和 `systemd` 检查会启动 NixOS 虚拟机，需要 `/dev/kvm`，容器里通常没有。只要拉取请求会触发 GitHub Actions CI（运行全部 `x86_64-linux` flake 检查矩阵，已包含 `docker`、`nixos` 和 `systemd`），就不需要在本地运行 NixOS 虚拟机检查，直接查看 CI 结果即可，只在排查虚拟机失败或验证未触发 CI 的改动时再在本地执行。没有 Nix 时，跑完针对性检查后由 CI 在拉取请求上运行完整检查。
 
 | 领域 | 检查项（`x86_64-linux` / `aarch64-linux`） | 说明 |
 |---|---|---|

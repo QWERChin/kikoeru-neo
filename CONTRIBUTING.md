@@ -132,14 +132,14 @@ Mock mode uses the JSON samples in `contract/`. It does not validate backend int
 
 ## Run checks
 
-Use focused checks while you work, then run the full set once before you open a pull request. The focused checks below run in any of the three environments. The full set needs Nix, which the Dev Container also contains. From the repository root:
+Use focused checks while you work, then run the checks affected by your change before opening a pull request. The focused checks below run in any of the three environments. Full flake checks need Nix, which the Dev Container also contains. From the repository root:
 
 ```sh
 nix flake check
 nix build .#book --no-link
 ```
 
-`nix flake check` defines **28 checks on `x86_64-linux`** and **16 checks on `aarch64-linux`**. The `docker`, `nixos` and `systemd` checks start NixOS virtual machines and need `/dev/kvm`, which a container usually does not have. Without Nix, run the focused checks and let CI run the full set on your pull request.
+`nix flake check` defines **28 checks on `x86_64-linux`** and **16 checks on `aarch64-linux`**. The `docker`, `nixos` and `systemd` checks start NixOS virtual machines and need `/dev/kvm`, which a container usually does not have. When your pull request runs GitHub Actions CI (which executes the full `x86_64-linux` flake matrix, including `docker`, `nixos` and `systemd`), you do not need to run NixOS VM checks locally — rely on the CI results instead, and run VM checks locally only when debugging VM failures or verifying changes where CI does not run. Without Nix, run the focused checks and let CI run the full set on your pull request.
 
 | Area | Checks (`x86_64-linux` / `aarch64-linux`) | Notes |
 |---|---|---|

@@ -11,7 +11,7 @@ nix flake check
 nix build .#book --no-link
 ```
 
-完整的 28 项 Rust、浏览器、桌面和虚拟机检查在 `x86_64-linux` 上定义。`aarch64-linux` 只包含其中 16 项不依赖 `x86_64` 工具链、浏览器或虚拟机的检查，不能把它的 `nix flake check` 当成同等运行覆盖。只跑相关检查时可以使用：
+完整的 28 项 Rust、浏览器、桌面和虚拟机检查在 `x86_64-linux` 上定义。`aarch64-linux` 只包含其中 16 项不依赖 `x86_64` 工具链、浏览器或虚拟机的检查，不能把它的 `nix flake check` 当成同等运行覆盖。`nixos`、`docker` 和 `systemd` 三个 NixOS 虚拟机检查会在拉取请求的 GitHub Actions `x86_64-linux` 检查矩阵中运行。改动会触发 PR CI 时不需要在本地运行这些虚拟机检查，直接查看 CI 结果即可，只在排查虚拟机失败或验证未触发 CI 的改动时再在本地执行。只跑相关检查时可以使用：
 
 ```sh
 nix build .#checks.x86_64-linux.rust-test --no-link
@@ -77,7 +77,7 @@ pnpm test
 - `docker`（`nix/docker-test.nix`）在虚拟机内运行真实 `docker.service`，载入新镜像和从未启动过的合成旧容器，验证 bind mount、镜像可写层、私密 0600 目录、自定义数据库路径、共享库与封面目录、`KIKOERU_DATA_DIR=/data` 分离挂载、单文件挂载覆盖等 `--volumes-from` 场景，实测 `--read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges:true` 运行、`HEALTHCHECK` 探针、拒绝非法数据目录权限与缺失配置，以及导入中途 `docker stop` 经 `tini` 转发 SIGTERM 后的事务回滚与 `.import-lock` 清理。
 - `systemd`（`nix/systemd-test.nix`）逐字节安装仓库的 `packaging/systemd/kikoeru-neo.service` 和独立 musl 静态包（不经 NixOS 模块或 PATH 包装脚本），用 `systemd-analyze verify` 校验单元，验证上游默认 PATH 解析 `/usr/bin/ffmpeg`、服务启动后等待 `/api/ready` 再以 `env -i` 与 `umask 077` 执行管理命令、沙箱内实际执行 ffmpeg 响度与波形分析、停服备份权限与可读性，以及移除 `/usr/bin/ffmpeg` 后服务照常就绪并恰好输出一条媒体工具告警。
 
-GitHub Actions 的 `CI` 工作流在托管 runner 上按检查分别运行，检查集合来自 flake 的 `x86_64-linux` 属性。只改书籍、用户指南、贡献指南、README 或 `AGENTS.md` 时，工作流会跳过，因此文档改动仍需在本地构建书籍。构建沙箱可能没有 `/usr/bin/env`，测试脚本使用 `#!/bin/sh`。需要写用户目录的检查必须指向临时目录，不依赖 `/homeless-shelter` 可写。
+GitHub Actions 的 `CI` 工作流在托管 runner 上按检查分别运行，检查集合来自 flake 的 `x86_64-linux` 属性，已包含 `nixos`、`docker` 和 `systemd` 三个虚拟机检查。日常 PR 改动依赖 CI 跑完这些虚拟机检查即可，不必在本地重复执行，仅在定位虚拟机失败或本地验证未触发 CI 的改动时单独运行。只改书籍、用户指南、贡献指南、README 或 `AGENTS.md` 时，工作流会跳过，因此文档改动仍需在本地构建书籍。构建沙箱可能没有 `/usr/bin/env`，测试脚本使用 `#!/bin/sh`。需要写用户目录的检查必须指向临时目录，不依赖 `/homeless-shelter` 可写。
 
 相关构建输入变化或手动触发时，CI 还在 `ubuntu-latest` 的 `containers` 任务中从头运行 `docker build --no-cache` 构建服务镜像与开发容器，并执行真实容器冒烟脚本。`scripts/docker-smoke.sh` 使用临时配置和新命名卷，等容器 healthy 且 `/api/ready` 为 200 后才创建合成管理员，失败时额外打印容器健康状态 JSON 以便排查。管理命令也会运行迁移，而 SQLite 的迁移锁不让两个进程排队，所以首次启动的迁移结束前不能在另一个进程里打开数据库。上面的 `docker-smoke` flake 检查用假 docker 命令验证这个顺序和失败时的清理。`scripts/devcontainer-smoke.sh` 不属于 flake 检查，由 CI 的 `containers` 任务在断网容器中验证 Bash 的三种启动方式、`sh` 和直接 `docker exec cargo`，并用 mold 编译一个小程序。它们不证明 aarch64 或 IDE 远端服务已实测，IDE 与原生 ARM64 验证需另行记录。
 

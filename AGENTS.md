@@ -96,7 +96,8 @@ When splitting a task between agents, agree on file ownership first:
 ## Verify and review
 
 Run the checks described in `CONTRIBUTING.md` and `book/src/testing.md`.
-Use focused checks during development, then `nix flake check` for the final
+Use focused checks during development, then verify affected targets (or
+`nix flake check` when full local verification is needed) for the final
 change. Report skipped checks and platform gaps.
 
 - The full check set is defined only on `x86_64-linux`. `nix flake check`
@@ -105,6 +106,10 @@ change. Report skipped checks and platform gaps.
   separate desktop workspace (`desktop`), Windows cross-checks (`windows`,
   `desktop-windows`), NixOS VM checks (`docker`, `nixos`, `systemd` —
   require `/dev/kvm`), `codex-review`, and packaging/release checks.
+- When a PR runs GitHub Actions CI (`x86_64-linux` flake matrix, which
+  includes `docker`, `nixos`, and `systemd`), do not run NixOS VM checks
+  locally — rely on the CI results instead. Run VM checks locally only
+  when debugging VM failures or verifying changes where CI does not run.
 - Root `cargo test --workspace --locked` covers the server crates' unit,
   integration, `proptest_bugs` and `invariant_*_fixes` suites, not
   `desktop/src-tauri/`; check desktop locally with
