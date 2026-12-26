@@ -34,6 +34,11 @@ kikoeru-neo import-legacy --source /srv/kikoeru-legacy-backup --dry-run
 
 `--root` maps library names; `--map-path` maps filesystem paths. They are not interchangeable. Full imports require mappings for all old libraries containing works and reject misspelled old names.
 
+`--dry-run` builds the exact import plan that a real run writes, so fatal problems that would refuse an import are reported upfront with exit status 2 (and listed under `refusal` with `--json`):
+
+- Missing or unknown `--root` mappings (in full imports), duplicate work codes, duplicate NFC/NFD-normalized work locations, duplicate users, voice actors, tags, relation rows, reviews (including after normalizing text `work_id` values) or play-history rows, and synthetic custom-circle ID collisions (`<= 0` circles remapped to `9,000,000,000 - old_id` colliding with an existing positive circle ID).
+- Out-of-range integer values outside the API DTO safe integer domains: `t_circle.id` or `t_tag.id` outside `1..=9,007,199,254,740,991` (`2^53 - 1`), `t_work.rate_count` outside `0..=4,294,967,295`, `t_review.updated_at` outside `±(2^53 - 1)`, or `t_play_histroy` playback positions exceeding `2^53 - 1` ms.
+
 ## Perform a full import
 
 Run as an account that can read the source copy and create the target. The subshell below selects an empty configuration to prevent a NixOS wrapper or inherited environment from selecting an existing PostgreSQL database. Choose unused target and output paths.
@@ -76,7 +81,7 @@ After checking that the preflight has no refusal reasons, import under the same 
 
 The password command runs only after a successful import. Replace `admin` with the retained administrator in your report. Old passwords are not migrated; set passwords for every account that needs to sign in.
 
-Read `import-report.json` in the target directory and resolve the generated configuration's `# TODO` entries and commented-out libraries. Old OpenList passwords are not read. Create files referenced by `password_file`, or add interface-managed libraries with the same IDs. Keep passwords out of the Nix store.
+Read `import-report.json` in the target directory and resolve the generated configuration's `# TODO` entries and commented-out libraries. Before completing a full import, the tool verifies SQLite `PRAGMA integrity_check`, foreign keys, API DTO integer domains and exact table and cover counts; on failure or a first Ctrl-C/SIGTERM, it rolls back and cleans up the partial target output. Old OpenList passwords are not read. Create files referenced by `password_file`, or add interface-managed libraries with the same IDs. Keep passwords out of the Nix store.
 
 Configure the new service to use the reviewed configuration and imported data directory. On NixOS, set `dataDir`, make the service user the owner, and use `0700` for directories and `0600` for files. Do not start a service in the target before importing or mix the import into an existing nonempty directory. Configured library IDs must match the import mappings.
 
@@ -134,7 +139,7 @@ After success:
 
 4. Start the new Compose service, wait for readiness, sign in and scan.
 
-Media stored only in the old container's writable layer does not become a mount automatically. Save and mount that media separately. The script handles old configuration, database and covers only. If import fails, it attempts to remove the volume it created for this run; check the error output. It does not remove pre-existing volumes.
+Media stored only in the old container's writable layer does not become a mount automatically. Save and mount that media separately. The script handles old configuration, database and covers only, and removes symbolic links from the copied container files so links inside the old container cannot reach host files. If import fails, it attempts to remove the volume it created for this run; check the error output. It does not remove pre-existing volumes.
 
 ## Scan and verify
 

@@ -30,7 +30,9 @@ Installers are not signed with a developer certificate; macOS uses ad-hoc signin
 2. After the connection check, the application opens the server's page. Sign in with your server account.
 3. Play a work and check pause, track changes and saved progress.
 
-This mode loads the server's frontend without copying its database to your computer. The address, network and certificate must be accessible from this computer. Plain HTTP has the same limits as in a browser; see [Security and networking](security.md). To change an incorrect server address, choose Switch mode (“切换模式”) on the login or Settings page. You do not need to sign in first.
+This mode loads the server's frontend without copying its database to your computer. The address, network and certificate must be accessible from this computer. Plain HTTP has the same limits as in a browser; see [Security and networking](security.md). During the `/api/health` connection check, every redirect hop is validated: the app rejects HTTPS-to-HTTP downgrades (including after an HTTP-to-HTTPS upgrade), cross-host redirects, non-HTTP(S) schemes, URLs containing credentials and chains longer than 10 redirects. Once opened, the window is pinned to the validated server origin and blocks navigation elsewhere.
+
+Remote server pages receive only a minimal capability set: switching mode, updating tray playback status, toggling and publishing desktop lyrics, listening to shell events and dragging their own window. They cannot open the folder picker, run local imports, open the local log folder or trigger cross-window maximize commands (`allow-internal-toggle-maximize` is omitted from remote capabilities and the lyrics overlay is non-maximizable). To change an incorrect server address, choose Switch mode (“切换模式”) on the login or Settings page. You do not need to sign in first.
 
 ## Run a local library
 
@@ -38,7 +40,7 @@ This mode loads the server's frontend without copying its database to your compu
 2. In Settings, add a local library and use the folder picker to choose a root containing work folders. Scan it using the [folder naming rules](libraries.md). OpenList and WebDAV libraries are also supported.
 3. Open the catalog and play a work. Local directories are watched by default; scheduled scans still need to be enabled separately.
 
-The embedded backend listens on a random `127.0.0.1` port and uses SQLite only. It ignores PostgreSQL and listener settings in the configuration. It is not a fixed-port server for other devices; install a separate server for that purpose.
+The embedded backend listens on a random `127.0.0.1` port and uses SQLite only. It ignores PostgreSQL and listener settings in the configuration. It is not a fixed-port server for other devices; install a separate server for that purpose. The shell automatically renews the local session token once a day only inside the active local player window matching that loopback origin.
 
 To import kikoeru-express state, open Settings → Desktop application (“设置 → 桌面应用”) in local mode and select the old data directory. Read the preflight report, then select old users to merge into the local account and any local libraries to add. The graphical importer merges favorites, reviews and progress only. Scans still create the works. Add OpenList libraries yourself; see [Migration](migration.md) for limits.
 
@@ -46,13 +48,13 @@ The desktop HTTP clients do not read the macOS or Windows system proxy settings.
 
 ## Close, quit or change mode
 
-Closing the window hides it while playback continues. Quit (“退出”) in the tray menu stops the application and local backend. Opening the application again shows the existing window instead of starting another local instance.
+Closing the window hides it while playback continues. Quit (“退出”) in the tray menu stops the application and local backend. Opening the application again, clicking the macOS Dock icon or selecting Show window (“显示窗口”) in the tray brings back the main window (even while the desktop lyrics window is visible) instead of starting another local instance.
 
 Switch mode (“切换模式”) in Settings returns to mode selection. If local mode unexpectedly shows a login page, quit through the tray and reopen the application so the shell issues fresh login credentials. Do not try to guess the local account's random password.
 
 ## Desktop lyrics
 
-While an audio track with subtitles plays, the button at the top right of the floating subtitle card, or “桌面歌词” in the tray menu, opens an always-on-top lyrics window that stays visible over other applications. Hovering over the lyrics shows buttons for changing track, text size and colour, and for locking the window; drag the text to move it. A locked window lets clicks through, and “解锁桌面歌词” in the tray menu unlocks it. The same button or tray item closes the window.
+In both local and server modes, while an audio track with subtitles plays, the button at the top right of the floating subtitle card (which opens the native lyrics window instead of browser Document Picture-in-Picture), or “桌面歌词” in the tray menu, opens a non-maximizable always-on-top lyrics window that stays visible over other applications. Hovering over the lyrics shows buttons for previous, play/pause, next, text size, colour and locking the window; drag the text to move it. A locked window lets clicks through, and “解锁桌面歌词” in the tray menu unlocks it. The same button or tray item closes the window, and rapid toggles converge cleanly to the expected open or closed state. Switching modes closes the lyrics window and clears previous lines; only the active playing window is authorized to publish lyric updates.
 
 ## Data and log locations
 

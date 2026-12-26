@@ -28,7 +28,9 @@ A server started in a terminal writes to stderr. Desktop local mode offers Open 
 
 The Docker image cannot start its default command without `/config/config.toml`. Its `KIKOERU_LISTEN` overrides the file's `listen`, and the health check uses that environment variable too. Clearing it requires a matching health-check change. The image has no `/bin/sh`; see [Docker installation](install-docker.md#listener-and-health-check) for an exec-form check.
 
-A normal Cargo backend build does not embed the frontend by default. If the API works but the home page returns a JSON 404, use the Nix server package, which includes the frontend.
+A normal Cargo backend build does not embed the frontend by default. If the API works but the home page returns a JSON 404, use the Nix server package, a released binary or image, or build with `--features embed-web` as described in [Contributing](../../CONTRIBUTING.md#build-the-full-server-without-nix).
+
+If the desktop application refuses to connect to a server, check whether a reverse proxy redirects across hosts, downgrades HTTPS to HTTP (including after an HTTP-to-HTTPS upgrade), uses a non-HTTP(S) scheme, embeds credentials in the redirect URL or chains more than 10 redirects. See [Connect to a server](desktop.md#connect-to-a-server).
 
 ## An administrator was created, but the page still asks for initialization
 
@@ -38,11 +40,11 @@ Imported accounts have no passwords. Set them with the [account commands](accoun
 
 ## Login is rate-limited even with the correct password
 
-Failed attempts accumulate by source address, and successful login does not clear earlier failures. Once the address limit is reached, wait for the counting window to expire, which can take about 2 minutes. Users behind a proxy or NAT may share an address. Check logged client addresses and `trusted_proxies` rather than trusting all sources to bypass the limit. Username-based limiting adds delay rather than a direct ban. See [Security and networking](security.md).
+Failed attempts accumulate by source address (IPv6 clients are counted per `/64` prefix), and successful login does not clear earlier failures. Password changes share this rate limiter. Once the address limit (10 failures across the current and preceding minute) is reached, wait for the counting window to expire, which can take about 2 minutes. Users behind a proxy or NAT may share an address. Check logged client addresses and `trusted_proxies` rather than trusting all sources to bypass the limit. Username-based and global limits add a 1-second delay rather than a direct ban. See [Security and networking](security.md).
 
 ## The server rejects data-directory permissions
 
-The data directory and SQLite file must not be writable by the group or other users. `secrets/` and the signing key must also be private, and `jwt.key` must be a regular file. After a restore, use service-account ownership, `0700` directories and `0600` files.
+The data directory and SQLite file must not be writable by the group or other users. `secrets/` and the signing key must also be private, and `neo.sqlite3`, `secrets/jwt.key`, `cache/`, `cache/tmp/`, `covers/` and `cache/thumbs/` refuse symbolic links. After a restore, use service-account ownership, `0700` directories and `0600` files. If startup reports `another kikoeru-neo server is using ...`, another instance holds `serve.lock` in that data directory; stop it before starting a new one.
 
 NAS-backed Docker data volumes, `0777` mounts or permission changes from `fsGroup` can trigger these checks. Store application data on a filesystem that can retain the required permissions. Media storage is separate and can be mounted read-only.
 
@@ -60,7 +62,7 @@ If deep changes do not appear, select “完整扫描（刷新网盘缓存）”
 
 Metadata failures do not prevent import. Folder names and placeholder covers are valid fallback results. Check source-request errors, whether `metadata.source` is `none`, and whether the metadata proxy is reachable from the backend. The desktop application does not read system proxy settings.
 
-A completed scan does not mean all local probing has finished. Remote audio and video are usually probed on first playback. Retrying metadata on the detail page does not rescan media files. Remote cover reads also depend on storage connectivity and rate limits.
+A completed scan does not mean all local probing has finished. Remote audio and video are usually probed on first playback. Retrying metadata on the detail page does not rescan media files. Remote cover reads also depend on storage connectivity and rate limits. Covers that exceed the image limits (32 MiB file size, 16,384 × 16,384 pixels or 256 MiB decoded) or use an unsupported or corrupt format are rejected with a warning in the server log, leaving the placeholder until a valid cover is available.
 
 ## Playback fails, preparation takes a long time, or `queue_full` appears
 

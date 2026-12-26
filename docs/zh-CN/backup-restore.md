@@ -45,7 +45,7 @@ sudo install -d -o kikoeru-neo -g kikoeru-neo -m 0700 /var/backup/kikoeru-neo
 sudo -u kikoeru-neo kikoeru-neo backup /var/backup/kikoeru-neo/before-upgrade
 ```
 
-SQLite 通过 `VACUUM INTO` 导出包含 WAL 中数据的一致数据库快照，不能替换成运行时只复制 `neo.sqlite3`。PostgreSQL 在只读快照事务中导出为 SQLite，要求源数据库迁移版本与程序一致，不需要 `pg_dump`。SQLite 备份命令不运行迁移。
+SQLite 通过 `VACUUM INTO` 导出包含 WAL 中数据的一致数据库快照，不能替换成运行时只复制 `neo.sqlite3`。PostgreSQL 在只读快照事务中导出为 SQLite，要求源数据库迁移版本与程序一致，不需要 `pg_dump`。在复制数据库和状态文件期间，`backup` 会对 `covers/` 和 `secrets/` 持有跨进程锁，防止并发的元数据刷新或媒体库密码修改造成文件与数据库快照不一致。SQLite 备份命令不运行迁移。
 
 ## 恢复到 SQLite
 

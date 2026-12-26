@@ -27,4 +27,4 @@ You need readable media folders or an OpenList or WebDAV service. The scanner id
 
 In these guides, a **library** is a storage root containing work folders. A **work folder** holds one work. The **catalog** is the combined browsing view, labeled “资料库” in the interface. Accounts, work codes, paths and addresses in examples are synthetic. Replace installation-specific values with your own.
 
-The [design book](https://github.com/QWERChin/kikoeru-neo/blob/main/book/src/SUMMARY.md) is in Chinese only and is intended for implementers. You do not need it to install or operate the application. The project is licensed under GPL-3.0-or-later.
+The [design book](../../book/src/SUMMARY.md) is in Chinese only and is intended for implementers. You do not need it to install or operate the application. The project is licensed under GPL-3.0-or-later.

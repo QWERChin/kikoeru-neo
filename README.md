@@ -25,12 +25,12 @@ The interface is currently in Simplified Chinese. The screenshots use synthetic 
 
 ## Features
 
-- Browse covers, search by circle, voice actor or tag, and keep favorites and reviews.
+- Browse covers, search by work code, title, circle or voice actor, filter by circle, voice actor, tag or library, choose works per page per account (20, 40, 60 or 100), and keep favorites and reviews.
 - Resume playback across devices with server-saved progress. Background playback and media controls depend on the browser and operating system.
-- Read local folders, OpenList and WebDAV libraries, with scheduled scans and optional local file watching.
-- Fetch metadata and covers from DLsite while preserving manual edits during normal refreshes.
-- Play audio with transcoding when needed, and video with HLS fallback and ASS subtitles. Audio also supports waveforms and loudness normalization.
-- Use a browser, install a PWA in a supported secure context, or connect through the desktop app.
+- Read local folders, OpenList and WebDAV libraries, with scheduled scans and optional local file watching. Store library state in SQLite by default or PostgreSQL.
+- Fetch metadata and covers from DLsite (with optional `asmr.one` fallback and `hvdb` voice-actor supplementation) while preserving manual edits during normal refreshes.
+- Play audio with transcoding when needed, waveforms, loudness normalization, a draggable floating subtitle card, a Document Picture-in-Picture subtitle window in supported desktop browsers, and an always-on-top desktop lyrics window in the desktop app. Play video with HLS fallback and ASS subtitles.
+- Use a browser, install a PWA in a supported secure context, or connect through the desktop app (either to an existing server or with a local library).
 
 ## Quick start
 
@@ -70,7 +70,7 @@ The image includes ffmpeg and ffprobe. See the [quick-start guide](docs/en/quick
 
 ## Contributing
 
-Read [CONTRIBUTING.md](CONTRIBUTING.md) for development, tests and pull requests. A Dev Container with every tool is included, so Docker is enough to start. The implementation design book is maintained in Chinese only; it is not required for installing or using the player.
+The backend uses Rust, axum, tokio and SQLx (SQLite and PostgreSQL); the embedded frontend uses Svelte 5, shared with the Tauri desktop shell, and Nix builds and tests the project. Read [CONTRIBUTING.md](CONTRIBUTING.md) for development, tests and pull requests. A Dev Container with every tool is included, so Docker is enough to start. The [implementation design book](book/src/SUMMARY.md) is maintained in Chinese only; it is not required for installing or using the player.
 
 ## License
 

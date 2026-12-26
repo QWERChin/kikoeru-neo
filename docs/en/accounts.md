@@ -47,9 +47,9 @@ After success, retain or remove temporary password files according to your crede
 
 ## Change a password or sign out in the interface
 
-The account section of Settings (“设置”) lets users change their password after entering the current one. A successful change invalidates existing logins and requires signing in again. Sign out all devices (“退出所有设备”) also revokes the user's API and media tokens. Signing out only the current device clears that page's saved login without revoking other tokens.
+The account section of Settings (“设置”) lets users change their password after entering the current one. Password changes share the login rate limiter so a leaked API token cannot be used to brute-force the current password. A successful change invalidates existing logins and requires signing in again. Sign out all devices (“退出所有设备”) also revokes the user's API and media tokens. Signing out only the current device clears that page's saved login without revoking other tokens.
 
-Ordinary users can browse and play all libraries; favorites, reviews and progress are personal. Administrators can also configure libraries, run scans and edit metadata. There is no per-user library access control.
+Ordinary users can browse and play all libraries; favorites, reviews and progress are personal. Administrators can also configure libraries, run scans and edit metadata. There is no per-user library access control. Usernames forbid control characters (including NUL bytes), and API text inputs such as reviews, progress paths and search filters reject embedded NUL bytes (`U+0000`) with HTTP 400 across both SQLite and PostgreSQL; see [Security and networking](security.md#input-media-and-file-boundaries).
 
 ## Imported accounts and initialization problems
 

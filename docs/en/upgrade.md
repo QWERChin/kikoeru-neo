@@ -8,7 +8,7 @@ Choose a target version before upgrading, check for database changes, and keep a
 2. Select the target version, read its change notes and check whether its database migrations differ. If that information is insufficient, assume migration is possible and [back up](backup-restore.md) first.
 3. Check the Settings task list for running or queued scans. Stop submitting new tasks and temporarily disable automatic scans and directory watching if needed.
 
-A restart interrupts running scans. They are marked `interrupted` on startup and need a new scan request. Queued tasks are requeued rather than canceled. Already committed data remains, but this is not a guarantee of automatic resume from the interruption point.
+A restart interrupts running scans. They are marked `interrupted` on startup and need a new scan request. Queued tasks are requeued rather than canceled. Graceful shutdown waits for in-flight metadata and cover commits to settle, and any cover replacement interrupted by a crash is recovered from `covers/.swap/` on startup. Already committed data remains, but this is not a guarantee of automatic resume from the interruption point. A `serve.lock` file in the data directory prevents two server instances from opening the same data directory at once.
 
 ## Docker
 

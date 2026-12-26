@@ -47,7 +47,7 @@ KIKOERU_CONFIG=/etc/kikoeru-neo/config.toml \
 | `public_url` | 未设置 | 可解析的 HTTP 或 HTTPS 地址，目前未用于生成链接。 |
 | `database.url` | 未设置 | 设置后使用 PostgreSQL，接受 `postgres://` 和 `postgresql://`。 |
 | `trusted_proxies` | `[]` | 信任哪些代理提供登录限流的客户端地址，只接受单个 IP。 |
-| `roots` | `[]` | 声明式媒体库，字段见[媒体库](libraries.md)。 |
+| `roots` | `[]` | 声明式媒体库，字段见[媒体库](libraries.md#用文件声明媒体库)。 |
 | `media.heavy_jobs` | `1` | 同时运行的转码任务数。 |
 | `media.light_jobs` | `4` | 后台探测、响度等轻任务的并发数。播放时的即时探测另有同样多的名额。 |
 | `media.job_timeout` | `"2h"` | 单个转码任务的超时。 |
@@ -73,6 +73,8 @@ asmr.one 默认按 `https://api.asmr.one/`、`https://api.asmr-200.com/`、`http
 在网页添加的媒体库保存在数据库中，修改立即生效，不改写 TOML。远端密码写入 `secrets/roots/<id>.<version>.password`。文件配置的媒体库在网页中只读。
 
 管理员设置页的“网络代理”也保存在数据库中，修改立即影响元数据请求，不是 `config.toml` 的参数。它用于 DLsite、asmr.one 和 hvdb，不代理 OpenList 或 WebDAV 媒体文件。代理地址从运行后端的机器访问，桌面本机模式才是个人电脑。凭据和传输限制见[安全与网络](security.md)。
+
+用户在设置页“外观”和“播放”里保存的偏好（强调色、每页作品数 20/40/60/100 且默认 40、音量均衡以及快进快退步长）按账号存入数据库，在多台设备间同步。“主题”以及悬浮字幕卡片位置只保存在当前浏览器的本地存储中。
 
 ## NixOS 模块选项
 
@@ -112,4 +114,4 @@ sudo -u kikoeru-neo kikoeru-neo db copy \
 
 服务器日志写到 stderr，由 systemd 或 Docker 收集。正常媒体读取只记 DEBUG，需要临时查看时设 `RUST_LOG=info,neo_server::http::access=debug`。日志可能包含用户名、路径和错误详情，对外提供前先删去自己的信息。
 
-数据目录保存数据库、`secrets/`、`covers/`、`lyrics/` 和可能存在的 `import-report.json`。`cache/transcode/`、`cache/thumbs/`、`cache/tmp/` 可重建。配置文件、配置引用的外部密码文件和原始媒体不包含在应用备份中，完整范围见[备份与恢复](backup-restore.md)。
+数据目录保存数据库、`secrets/`、`covers/`、`lyrics/` 和可能存在的 `import-report.json`。`cache/transcode/`、`cache/thumbs/`、`cache/tmp/` 可重建。配置文件、配置引用的外部密码文件和原始媒体不包含在应用备份中，完整范围见[备份与恢复](backup-restore.md#备份范围)。

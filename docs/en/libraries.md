@@ -16,7 +16,7 @@ This synthetic layout illustrates the structure; use your own works' codes:
       02.mp3
 ```
 
-Set the library path to `/srv/media/works`, not the individual work folder. Folders without codes are traversed as categories; audio filenames do not create works. Symbolic links are not followed. Multiple locations with the same work code appear as one work, with locations listed on its detail page.
+Set the library path to `/srv/media/works`, not the individual work folder. Folders without codes are traversed as categories; audio filenames do not create works. Symbolic links are never followed (on Linux, local lookups use `openat2` with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS` or component-by-component `O_NOFOLLOW`, and directory walks bound open file descriptors to tree depth). Multiple locations with the same work code appear as one work, with locations listed on its detail page.
 
 ## Add a library in the interface
 
@@ -30,7 +30,7 @@ Sign in as an administrator, open Settings (“设置”) and select Add library
 
 OpenList playback uses `fs/link`, which requires administrator access. An ordinary account that can list folders is not sufficient. The account's base path `/` is separate from the kikoeru-neo library's `base_path`, which should still select the desired media folder.
 
-WebDAV supports Basic authentication only. It follows at most 5 redirects, and only when the scheme, host and port stay unchanged. A browser login page or cross-host login redirect is not a usable DAV endpoint. See [Security and networking](security.md) for HTTP and certificate limits.
+WebDAV supports Basic authentication only. It follows at most 5 redirects, and only when the scheme, host and port stay unchanged. `207 Multi-Status` XML responses are capped at 64 nesting levels, and listing `href` entries pointing outside the listed collection are rejected. A browser login page or cross-host login redirect is not a usable DAV endpoint. See [Security and networking](security.md) for HTTP and certificate limits.
 
 ## Declare libraries in a file
 
@@ -91,7 +91,7 @@ Leaving the page stops displaying progress but does not stop the task. Use Cance
 
 The full-scan control is currently labeled **“完整扫描（刷新网盘缓存）”**, meaning “Full scan (refresh cloud-drive cache).” Despite that label, it only disables the work-directory listing-hash shortcut for OpenList and WebDAV, making the scanner traverse each work again. **It does not refresh OpenList's cache.** Use it when deep changes were not reflected in a parent listing. If OpenList itself still returns stale listings, handle its cache in OpenList first. Automatic scans are ordinary scans, not full scans.
 
-Metadata failures do not prevent importing or playing a work. It can initially use its folder name and a placeholder cover, or a cover found in its folder. Retry metadata retrieval from the detail page when connectivity returns. Scanning reads candidate cover images as well as directory listings.
+Metadata failures do not prevent importing or playing a work. It can initially use its folder name and a placeholder cover, or a cover found in its folder. Retry metadata retrieval from the detail page when connectivity returns. Scanning reads candidate cover images as well as directory listings. Both downloaded and folder covers accept JPEG, PNG and WebP images up to 32 MiB, at most 16,384 × 16,384 pixels and a 256 MiB uncompressed decode limit (PNG and WebP are normalized to JPEG); oversized, corrupt or unsupported images are skipped without blocking the work import.
 
 ## Automatic scans and filesystem watching
 
@@ -112,4 +112,4 @@ Network shares and Docker Desktop mounts may not deliver filesystem notification
 
 A failed directory listing, such as disconnected storage or denied access, does not mark existing works missing. An empty local root is reported as unavailable; add the first work before scanning. A successful but empty OpenList or WebDAV listing is different: it can mark every location in that library missing, so after the remote folder was emptied or moved, check that it lists your works before scanning. If some work folders cannot be traversed, existing tracks are retained, but the overall task can still show completed. Detailed scan summaries are not currently exposed by the task API, so check logs when content is missing.
 
-Works confirmed missing are hidden by default while their favorites and progress remain. An administrator can delete their database records under Missing works and locations (“缺失的作品和位置”). Removing a work also removes its favorites, progress and covers, so back up first. Deleting a library does not delete source media. Re-adding the same ID and path and scanning can restore content that still exists.
+Works confirmed missing are hidden by default while their favorites and progress remain. An administrator can delete their database records under Missing works and locations (“缺失的作品和位置”). Removing a work also removes its favorites, progress, reviews and covers, so back up first. Deleting a library does not delete source media. Re-adding the same ID bumps its internal `source_version` and invalidates previously cached transcodes and analysis for that ID; scanning again restores content that still exists.

@@ -33,20 +33,20 @@ These are the versions the flake pins and CI tests. Other recent versions usuall
 
 | Tool | Version | Used for |
 |---|---|---|
-| Rust (rustc, cargo, rustfmt, clippy) | 1.98 | The backend. rust-analyzer is optional, for editors. |
+| Rust (rustc, cargo, rustfmt, clippy) | 1.98.1 | The backend. rust-analyzer is optional, for editors. |
 | A C toolchain (gcc or clang) and libc headers | Any current | Build scripts of Rust dependencies, including the bundled SQLite. |
-| mold | 2.42 | Required: `.cargo/config.toml` links with `-fuse-ld=mold` on Linux. |
-| Node.js | 22 | The frontend. |
-| pnpm | 12.9 | Frontend dependencies from `web/pnpm-lock.yaml`. |
-| ffmpeg and ffprobe | 9.0, a full build | Running the server and generating synthetic media in tests. Tests need the encoders `libx264`, `aac`, `libmp3lame`, `libvpx-vp9`, `libopus`, `mpeg4`, `flac` and the lavfi sources, which a distribution's full `ffmpeg` package has. |
-| sqlx-cli | 0.9, with SQLite and PostgreSQL | `scripts/sqlx-prepare.sh` after query or migration changes. |
-| PostgreSQL | 18 | `initdb` and `pg_ctl` for the PostgreSQL tests and `sqlx-prepare.sh`. Run them as a normal user. |
-| Python 3 with fonttools and brotli | 3.14, fonttools 4.63 | `nix/fallback-fonts.py`, which builds the subtitle fallback fonts, and `scripts/bench.py`. |
-| Liberation Sans and Noto Sans CJK fonts | 2.1, 2.004 | Sources of the subtitle fallback fonts embedded in the frontend. |
+| mold | 2.42.1 | Required: `.cargo/config.toml` links with `-fuse-ld=mold` on Linux. |
+| Node.js | 22.23 | The frontend. |
+| pnpm | 12.9.0 | Frontend dependencies from `web/pnpm-lock.yaml`. |
+| ffmpeg and ffprobe | 9.0.1, a full build | Running the server and generating synthetic media in tests. Tests need the encoders `libx264`, `aac`, `libmp3lame`, `libvpx-vp9`, `libopus`, `mpeg4`, `flac` and the lavfi sources, which a distribution's full `ffmpeg` package has. |
+| sqlx-cli | 0.9.0, with SQLite and PostgreSQL | `scripts/sqlx-prepare.sh` after query or migration changes. |
+| PostgreSQL | 18.6 | `initdb` and `pg_ctl` for the PostgreSQL tests and `sqlx-prepare.sh`. Run them as a normal user. |
+| Python 3 with fonttools and brotli | 3.14.7, fonttools 4.63.0 | `nix/fallback-fonts.py` (subtitle fallback fonts), `scripts/bench.py`, `scripts/soak.py`, and `scripts/tests/test_bug_properties.py`. |
+| Liberation Sans and Noto Sans CJK fonts | 2.1.5, 2.004 | Sources of the subtitle fallback fonts embedded in the frontend. |
 | Playwright browsers | Chromium and Firefox for `@playwright/test` 1.63.0 | Browser tests. Install them with `pnpm exec playwright install --with-deps chromium firefox` in `web/`. The Chinese interface also needs a CJK font installed for screenshots to show text. |
-| mdBook | 0.5 | Building the design book. |
+| mdBook | 0.5.4 | Building the design book. |
 
-The Linux desktop application has its own workspace in `desktop/` and also needs pkg-config, GTK 3, WebKitGTK 4.1, libsoup 3, librsvg, libayatana-appindicator and GStreamer with the base, good, bad and libav plugins, with their development headers. The NixOS VM checks need Nix and KVM and cannot run without them.
+The Linux desktop application has its own Cargo workspace and `Cargo.lock` in `desktop/src-tauri/` (keep its pinned `sqlx` revision aligned with the root `Cargo.toml`) and also needs pkg-config, GTK 3, WebKitGTK 4.1, libsoup 3, librsvg, libayatana-appindicator and GStreamer with the base, good, bad and libav plugins, with their development headers. The NixOS VM checks need Nix and KVM and cannot run without them.
 
 ## Build
 
@@ -139,29 +139,88 @@ nix flake check
 nix build .#book --no-link
 ```
 
-The `docker` and `nixos` checks start NixOS virtual machines and need `/dev/kvm`, which a container usually does not have. Without Nix, run the focused checks and let CI run the full set on your pull request. `nix flake check` builds the checks defined for the current system. The following checks are defined only on `x86_64-linux`: `rust-lint`, `rust-test`, `rust-test-pg`, `e2e`, `e2e-mock`, `windows`, `desktop`, `desktop-windows`, `docker` and `nixos`. The `neo-typegen` package's test phase also runs only on x86_64. A successful ARM64 check does not imply equivalent test coverage. GitHub CI runs the x86_64 check set.
+`nix flake check` defines **28 checks on `x86_64-linux`** and **16 checks on `aarch64-linux`**. The `docker`, `nixos` and `systemd` checks start NixOS virtual machines and need `/dev/kvm`, which a container usually does not have. Without Nix, run the focused checks and let CI run the full set on your pull request.
 
-`rust-test` runs the root Rust workspace with the embedded frontend. The desktop shell is a separate workspace. `rust-test-pg` runs selected database, scheduler and scanner targets, not every workspace test against PostgreSQL. Windows cross-checks prove compilation, not runtime behavior. Documentation-only changes are skipped by CI's path filters, so build the book locally.
+| Area | Checks (`x86_64-linux` / `aarch64-linux`) | Notes |
+|---|---|---|
+| Docs, types & web | `book`, `neo-typegen`, `web` | `neo-typegen`'s TypeScript contract check phase runs only on `x86_64-linux`. |
+| Server builds & Rust suites | `neo-server`; `x86_64-linux` only: `neo-server-static`, `rust-lint`, `rust-test`, `rust-test-pg` | `rust-lint` checks formatting, Clippy with and without `embed-web`, and both `.sqlx/` caches. `rust-test` runs the root workspace with the embedded frontend. `rust-test-pg` runs selected DB, scheduler, scanner, schema-parity and copy tests on PostgreSQL 18.6. |
+| Browser E2E (Playwright) | `x86_64-linux` only: `e2e`, `e2e-mock` | `e2e` tests the production `neo-server` binary; `e2e-mock` tests UI flows against `vite dev` mock data. |
+| Desktop & Windows cross-checks | `x86_64-linux` only: `desktop`, `desktop-windows`, `windows` | `desktop` builds, tests and lints `desktop/src-tauri/` on Linux. Windows cross-checks prove compilation, not runtime behavior. |
+| NixOS VM integration tests | `x86_64-linux` only (needs `/dev/kvm`): `docker`, `nixos`, `systemd` | Test the Docker image and container migration, the NixOS module, and `packaging/systemd/kikoeru-neo.service`. |
+| Container & media tooling | `docker-image`, `dockerfile`, `docker-rootfs`, `docker-migrate`, `docker-smoke`, `ffmpeg` | Static/structural container checks, BATS checks for `scripts/docker-smoke.sh` and `scripts/docker-migrate.sh`, and reduced ffmpeg verification. |
+| Release, audit & review scripts | `github-release`, `ghcr-release`, `release-ci-gate`, `pnpm-audit`, `soak`, `codex-review` | Unit, BATS and ShellCheck suites for release gates, frontend audit policy, soak tooling and `.agents/skills/kikoeru-code-review/`. |
 
-Focused checks for the backend:
+A successful `aarch64-linux` check does not imply equivalent test coverage. GitHub CI (`.github/workflows/ci.yml`) runs all 28 `x86_64-linux` flake checks plus Docker container build and smoke jobs (`scripts/docker-smoke.sh` and `scripts/devcontainer-smoke.sh`) when container inputs change. A separate workflow (`.github/workflows/audit.yml`) audits `Cargo.lock`, `desktop/src-tauri/Cargo.lock` and `web/pnpm-lock.yaml` on lockfile changes and daily. CI's `paths-ignore` skips documentation-only paths (`book/**`, `docs/**`, `AGENTS.md`, `README*.md`, `CONTRIBUTING*.md`), so run `nix build .#book --no-link` and verify links locally.
+
+### Backend and PostgreSQL checks
 
 ```sh
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo test --locked -p neo-core --test contract
-cargo test --locked -p neo-server --test api_task_admin
-cargo test --locked -p neo-scanner
+cargo clippy --workspace --all-targets --locked --features neo-server/embed-web -- -D warnings
+cargo test --workspace --locked
 scripts/sqlx-prepare.sh --check
 ```
 
-Replace the crate or test target with the one affected by your change. For the frontend, run from `web/`:
+The second `clippy` command needs a built `web/build`. For targeted backend runs, substitute the affected crate or test target:
+
+```sh
+cargo test --locked -p neo-core --test contract
+cargo test --locked -p neo-server --test contract_import
+cargo test --locked -p neo-server --test api_task_admin
+cargo test --locked -p neo-scanner
+```
+
+Property-based and invariant regression suites live alongside the crate tests and run as part of `cargo test --workspace --locked`, or directly:
+
+```sh
+cargo test --locked -p neo-storage --test proptest_bugs
+cargo test --locked -p neo-scanner --test proptest_bugs --test invariant_meta_fixes --test invariant_tracks_fixes
+cargo test --locked -p neo-server --test proptest_bugs --test invariant_concurrency_fixes --test invariant_data_fixes --test invariant_sec_fixes
+cargo test --locked -p webdav-client --test invariant_webdav_fixes
+```
+
+To run the PostgreSQL 18.6 test suite locally, use the flake check `nix build .#checks.x86_64-linux.rust-test-pg --no-link`, or start a throwaway local PostgreSQL 18.6 server as a normal user (`initdb` / `pg_ctl` over a Unix socket) and run the same targets:
+
+```sh
+KIKOERU_TEST_BACKEND=postgres \
+KIKOERU_TEST_PG="postgres:///test_db?host=/tmp/pg-sock&user=postgres" \
+cargo test --workspace --locked \
+  --test db --test legacy_state --test pg_schema --test db_copy \
+  --test tasks --test scan --test metadata --test password_cleanup -- --include-ignored
+```
+
+To run the reproducible synthetic backend performance benchmark:
+
+```sh
+cargo run --release --locked -p neo-server --example perf_bench
+```
+
+### Desktop shell checks
+
+`desktop/src-tauri/` is a separate Cargo workspace. Build `web/build` first, then run from `desktop/src-tauri/`:
+
+```sh
+SQLX_OFFLINE=true cargo test --locked
+SQLX_OFFLINE=true cargo clippy --locked --all-targets -- -D warnings
+```
+
+With Nix on `x86_64-linux`, you can run `nix build .#checks.x86_64-linux.desktop --no-link` and `nix build .#checks.x86_64-linux.desktop-windows --no-link`.
+
+### Frontend checks and benchmarks
+
+Run from `web/`:
 
 ```sh
 pnpm check
 pnpm test
+pnpm exec vitest run -c vitest.bench.config.ts
 pnpm build
 pnpm e2e:mock
 ```
+
+`pnpm check` regenerates API types, syncs SvelteKit, runs `svelte-check`, and type-checks `src/service-worker`. `pnpm test` runs the Vitest unit, property and invariant suites (including `src/lib/invariant-fixes.test.ts`). `vitest.bench.config.ts` runs the synthetic frontend hot-path benchmark (`src/lib/perf.bench.ts`).
 
 Browser tests against the production server need a server with the embedded frontend. Build it with `nix build .#neo-server` or as described in [Build the full server without Nix](#build-the-full-server-without-nix), then run this in `web/` with the matching path:
 
@@ -170,7 +229,24 @@ KIKOERU_NEO_BIN=../result/bin/kikoeru-neo pnpm e2e
 KIKOERU_NEO_BIN=../target/release/kikoeru-neo pnpm e2e
 ```
 
-The Nix shell and the Dev Container supply the Playwright browsers. Focused Cargo and pnpm checks do not replace the final flake checks. The [testing chapter](book/src/testing.md) is in Chinese and describes the coverage boundaries and hardware validation that automation cannot replace.
+### Script, container and book checks
+
+```sh
+python3 scripts/tests/test_bug_properties.py
+nix build .#checks.x86_64-linux.soak --no-link
+nix build .#checks.x86_64-linux.docker-smoke --no-link
+nix build .#checks.x86_64-linux.codex-review --no-link
+nix build .#book --no-link
+```
+
+After building the server or Dev Container images locally with Docker, you can run the same container smoke scripts CI runs:
+
+```sh
+bash scripts/docker-smoke.sh kikoeru-neo:ci
+bash scripts/devcontainer-smoke.sh kikoeru-neo-dev:ci
+```
+
+The Nix shell and the Dev Container supply the Playwright browsers. Focused Cargo, pnpm and Python checks do not replace the final flake checks. The [testing chapter](book/src/testing.md) is in Chinese and describes the coverage boundaries and hardware validation that automation cannot replace.
 
 ## Keep the code and specification consistent
 
@@ -196,4 +272,4 @@ Signed-off-by: Your Name <you@example.com>
 
 Open a pull request against `main` with what changed, why, and how you verified it. State skipped checks and known gaps. User-facing documentation is maintained in parallel under `docs/en/` and `docs/zh-CN/`, with same-language navigation. Keep the two versions consistent. Write book pages in Simplified Chinese and code comments in English.
 
-CI must pass before merge whenever it runs. Fix failures rather than bypassing them. The maintainer may also run an AI-assisted correctness review. Verify each finding against a concrete trigger, fix confirmed bugs with regression coverage, and explain rejected findings. Contributors do not need an AI subscription or the maintainer's review setup. Merging and release publication remain maintainer actions.
+CI must pass before merge whenever it runs. Fix failures rather than bypassing them. The maintainer may also run an AI-assisted correctness review using `.agents/skills/kikoeru-code-review/` (whose scripts are checked by the `codex-review` flake check). Verify each finding against a concrete trigger, fix confirmed bugs with regression coverage, and explain rejected findings. A review is evidence, not permission to push, merge, publish or deploy. Contributors do not need an AI subscription or the maintainer's review setup. Merging and release publication remain maintainer actions.

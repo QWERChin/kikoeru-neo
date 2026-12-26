@@ -115,7 +115,7 @@ docker compose ps
 docker compose logs --tail 100 kikoeru-neo
 ```
 
-Enter the password when prompted. Account creation should print `created admin admin`. Wait for the service to become `healthy`, then open `http://127.0.0.1:8888` on the Docker host. For a remote host, use [SSH port forwarding](install-nixos.md#activate-create-an-administrator-and-connect) or configure a [reverse proxy](security.md). Sign in and follow [Libraries and scanning](libraries.md) to reach first playback.
+Enter the password when prompted. Account creation should print `created admin admin`. Running `user create` before `docker compose up -d` completes initial database setup first; if you instead run `docker compose exec` on a newly started container, wait until `docker compose ps` reports `healthy` so first-start migrations finish. Wait for the service to become `healthy`, then open `http://127.0.0.1:8888` on the Docker host. For a remote host, use [SSH port forwarding](install-nixos.md#activate-create-an-administrator-and-connect) or configure a [reverse proxy](security.md). Sign in and follow [Libraries and scanning](libraries.md) to reach first playback.
 
 ## Everyday administration
 
@@ -129,7 +129,7 @@ To use PostgreSQL, set `database.url` in `config.toml` or override it with `KIKO
 
 The image sets `KIKOERU_LISTEN=0.0.0.0:8888`, overriding `listen` in the configuration file. Usually you only need to change the host port in `ports`. To change the container port, update both `KIKOERU_LISTEN` and the mapping. The health check follows that environment variable.
 
-The health check requests `/api/ready` every 30 seconds, has a 10-second timeout and marks the container unhealthy after 3 consecutive failures. The initial grace period is 120 seconds. If you clear `KIKOERU_LISTEN` to use the file's listener, give the health check its own address. For a file setting of `listen = "0.0.0.0:9000"`, replace the relevant Compose entries with:
+The health check requests `/api/ready` every 30 seconds (every 2 seconds during the 120-second initial grace period), has a 10-second timeout and marks the container unhealthy after 3 consecutive failures. If you clear `KIKOERU_LISTEN` to use the file's listener, give the health check its own address. For a file setting of `listen = "0.0.0.0:9000"`, replace the relevant Compose entries with:
 
 ```yaml
     environment:

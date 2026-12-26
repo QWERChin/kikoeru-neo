@@ -45,7 +45,7 @@ HTTP 不加密密码、API token、媒体 token 和内容，网络中的攻击�
 
 OpenList 和 WebDAV 文件由后端取回再转发给浏览器，浏览器不会直接拿到 OpenList 直链。OpenList 账号必须是管理员且基础路径为 `/`，因此应保护它的凭据和后端数据目录。WebDAV 每次请求携带 Basic 凭据，HTTP 传输不能保护密码。
 
-存储客户端使用编译进二进制的公共 CA 根证书，不读取系统自定义 CA。给容器挂载自签 CA 文件不能让 OpenList 或 WebDAV 自动信任它。需要 HTTPS 时使用受支持的证书链，不关闭证书校验。PostgreSQL 的证书配置是另一条路径，可通过 `sslrootcert` 指定，见[配置](configuration.md)。
+存储客户端使用编译进二进制的公共 CA 根证书，不读取系统自定义 CA。给容器挂载自签 CA 文件不能让 OpenList 或 WebDAV 自动信任它。需要 HTTPS 时使用受支持的证书链，不关闭证书校验。PostgreSQL 的证书配置是另一条路径，可通过 `sslrootcert` 指定，见[配置](configuration.md#更换数据库)。
 
 文件配置引用 `password_file`，网页添加的密码保存为数据目录中 `secrets/roots/<id>.<version>.password`。Nix store 可被本机用户读取，不能把密码写进 NixOS `settings`。备份包含这些密码，保护范围应与数据目录相同。
 
@@ -55,8 +55,16 @@ WebDAV 和元数据客户端会使用进程环境中的 HTTP 代理设置，Open
 
 所有登录用户都能浏览媒体库，当前没有按用户隐藏作品或媒体库的权限机制。只把管理员权限交给可以信任其选择后端可读目录和网络地址的人。本地文件不跟随符号链接，但服务账号仍应只拥有所需权限。
 
-API token 有效 30 天，媒体 token 有效 6 小时。修改密码或“退出所有设备”立即撤销该用户已有 token，删除用户也使其 token 失效。怀疑凭据泄露时使用这些操作，并检查保存过 token 的代理日志和备份，见[账号](accounts.md)。
+API token 有效 30 天，只通过 `Authorization: Bearer` 请求头接受，不从 URL 查询参数读取。媒体 token 有效 6 小时，不能当作 API token 使用。封面请求也接受限定在 `/api/works` 路径下的 `SameSite=Strict` cookie（HTTPS 用 `__Secure-kikoeru-media`，HTTP 用 `kikoeru-media`）。为了限制重复或伪造 cookie 放大校验和数据库查询，服务端每次请求会去重并按每个 cookie 名称最多校验 2 个值。修改密码或“退出所有设备”立即撤销该用户已有 token，删除用户也使其 token 失效。怀疑凭据泄露时使用这些操作，并检查保存过 token 的代理日志和备份，见[账号](accounts.md)。
 
-登录地址限流按当前和上一分钟窗口累计，达到 10 次失败后暂时拒绝该地址。反向代理配置错误或多个用户共用 NAT 会共享这个限制。它不能代替强密码、HTTPS 或入口防护。
+登录和修改密码共用限流器，按来源地址的当前和上一分钟窗口累计失败次数（IPv6 按 `/64` 前缀计数），达到 10 次后以 HTTP 429 暂时拒绝该地址。按用户名维度（两个 5 分钟窗口内 20 次失败）和全局维度（每分钟 200 次失败）只增加 1 秒延迟，不会直接锁死账号。反向代理配置错误或多个用户共用 NAT 会共享来源地址限制。限流不能代替强密码、HTTPS 或入口防护。
 
-远端存储地址和 OpenList 返回的直链仍可能访问局域网资源，管理员和远端服务属于信任边界。需要更严格的隔离时，用独立运行账号、容器网络或防火墙限制后端的出站访问。恢复演练必须另行隔离，见[备份与恢复](backup-restore.md)。
+## 输入、媒体与文件边界
+
+- **NUL 字节拒绝**：用户名禁止控制字符，写入或查询数据库文本列的 API 字段（包括评价、进度 `group_path` 以及作品搜索和筛选参数 `q`、`va`、`root`）在 SQLite 和 PostgreSQL 上统一以 HTTP 400 拒绝内嵌 NUL 字节（`U+0000`），避免两个数据库行为不一致或导致 `db copy` 失败。
+- **封面与元数据限额**：远端元数据响应上限为 4 MiB。在线下载的封面、作品文件夹封面和按需生成的缩略图只接受 JPEG、PNG 和 WebP，在分配像素缓冲前强制检查 32 MiB 原始文件上限、16,384 × 16,384 像素上限和 256 MiB 未压缩解码内存上限，并将 PNG 和 WebP 统一转为 JPEG。
+- **符号链接防护**：本地媒体存储从不跟随符号链接（Linux 上使用带 `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS` 的 `openat2`，其他环境逐层使用 `O_NOFOLLOW`）。数据目录初始化和启动清理 `cache/tmp/` 会通过 `O_NOFOLLOW` 或重解析点检查拒绝 `neo.sqlite3`、`secrets/jwt.key`、`cache/`、`cache/tmp/`、`covers/` 和 `cache/thumbs/` 上的符号链接。`kikoeru-neo backup` 同样跳过符号链接。
+- **HLS 轨道绑定**：HLS 分片请求（`/api/tracks/{id}/hls/{set}/{segment}`）会将 `{set}` 摘要与目标视频轨道身份（轨道 ID、媒体库 ID、`source_version`、位置路径和相对路径）绑定，跨轨道或不匹配的 `{set}` 标识会返回 HTTP 404。
+- **重定向与 WebDAV 限制**：DLsite 元数据和封面请求在重定向时强制校验完整的协议、主机和端口来源一致（最多 5 跳）。WebDAV 仅在协议、主机和端口均不变时跟随最多 5 次重定向，`207 Multi-Status` XML 嵌套深度上限为 64 层，并拒绝指向当前目录之外的 `href` 目标。
+
+远端存储地址和 OpenList 返回的直链仍可能访问局域网资源，管理员和远端服务属于信任边界。需要更严格的隔离时，用独立运行账号、容器网络或防火墙限制后端的出站访问。恢复演练必须另行隔离，见[备份与恢复](backup-restore.md#在隔离环境验证恢复)。
