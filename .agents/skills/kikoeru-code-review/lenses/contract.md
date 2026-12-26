@@ -26,11 +26,15 @@ Hunt for:
 2. ts-rs output that does not match what serde actually emits, so the
    generated TypeScript type lies to the frontend.
 3. A handler that returns a status code or error code the contract does not
-   list, or a different one from what the frontend checks for.
-4. Frontend code (`web/src/lib/api/`, stores, pages) that reads a field the
-   backend never sets, ignores `null`, assumes an order or page size the
-   backend does not guarantee, or hand-writes a type for an API response
-   instead of using the generated one.
+   list, returns a different one from what the frontend checks for, or
+   accepts U+0000 NUL bytes (`neo_core::text::contains_nul`) in text
+   persisted to database `TEXT` columns instead of returning 400
+   `invalid_request`.
+4. Frontend code (`web/src/lib/api/`, `web/src/lib/desktop/`, stores,
+   pages) that reads a field the backend never sets, ignores `null`,
+   assumes an order or page size the backend does not guarantee, or
+   hand-writes a type for an API or desktop IPC response instead of using
+   the generated one.
 5. A contract test that would still pass if a field were renamed, dropped,
    or changed type.
 6. A DTO or handler change that alters the wire format with no matching

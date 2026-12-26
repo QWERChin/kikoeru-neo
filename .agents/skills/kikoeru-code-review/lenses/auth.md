@@ -20,7 +20,12 @@ The spec's rules to check against:
   Admin rights are read from the user table on every request, never from
   the token.
 - The cover routes also read the media token from the `kikoeru-media` or
-  `__Secure-kikoeru-media` cookie. No other route reads those cookies.
+  `__Secure-kikoeru-media` cookie (`CoverUser` caps and deduplicates
+  candidates per cookie name before DB checks). No other route reads those
+  cookies.
+- HLS segment routes bind `{set}` to the requested track's identity
+  (`IssuedSets` in `http/video.rs`) so a segment ID from another track is
+  refused. `Tokens::issue` uses saturating expiry arithmetic.
 - Password failures are counted before the password is checked, per client
   address (10 per 1-2 minutes, then 429), per user name (slow down, never
   lock out), and globally. The client address comes from the TCP peer, or
@@ -30,14 +35,19 @@ The spec's rules to check against:
 
 Hunt for:
 
-1. A route mounted outside the auth or admin layer it needs, or a new route
-   a media token can reach.
+1. A route mounted outside the auth or admin layer it needs, a new route a
+   media token can reach, or a cross-track HLS `{set}` bypass.
 2. A token path that skips the user-row check, so a revoked token still
-   works.
+   works, or an unbounded cookie-verification fan-out.
 3. A non-admin user reaching admin behaviour, or one user reading or
    changing another user's progress, favourites, reviews, or settings.
 4. Counting that happens after the password check, or that a concurrent
    request can slip past.
 5. In the desktop app, a Tauri command or capability the web view can reach
-   that the book does not intend, given that the web view renders library
-   metadata fetched from the internet.
+   that the book does not intend (especially leakage between
+   `LOCAL_PERMISSIONS`, `REMOTE_PERMISSIONS`, `capabilities/picker.json`
+   and `capabilities/lyrics.json`), `lyrics_lines` accepting calls from a
+   non-active window (`active_window`), `local::renew_script` injecting
+   tokens outside the exact loopback origin or into non-player windows, or
+   `validate_redirect_hop` allowing HTTPS-to-HTTP downgrades, cross-host
+   hops, unsafe schemes, or userinfo.

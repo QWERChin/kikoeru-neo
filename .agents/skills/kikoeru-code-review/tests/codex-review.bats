@@ -157,6 +157,17 @@ prompt() {
   [ "$output" = "$(printf 'correctness\ncontract\nauth\ndata')" ]
 }
 
+@test "lenses cover text validation, stored roots, and desktop IPC helpers" {
+  run "$scripts/build_prompt.sh" --lenses files crates/neo-core/src/text.rs
+  [ "$output" = "$(printf 'correctness\ndata')" ]
+
+  run "$scripts/build_prompt.sh" --lenses files crates/neo-server/src/roots.rs
+  [ "$output" = "$(printf 'correctness\nauth\ndata')" ]
+
+  run "$scripts/build_prompt.sh" --lenses files web/src/lib/desktop/lyrics-window.ts
+  [ "$output" = "$(printf 'correctness\ncontract')" ]
+}
+
 @test "a directory brings the lenses of the files inside it" {
   change crates/neo-server/src/http/auth.rs 'feat: auth'
   run "$scripts/build_prompt.sh" --lenses files crates/neo-server/src/http

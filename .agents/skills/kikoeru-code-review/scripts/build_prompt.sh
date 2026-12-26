@@ -18,11 +18,11 @@ usage() {
 }
 
 # Paths whose change can break the wire format or its consumers.
-contract_re='^(crates/neo-core/src/dto/|contract/|book/src/(contract|api)\.md$|crates/neo-typegen/|crates/neo-server/src/http/|web/src/lib/(api|stores|player)/|desktop/src-tauri/src/)'
+contract_re='^(crates/neo-core/src/dto/|contract/|book/src/(contract|api)\.md$|crates/neo-typegen/|crates/neo-server/src/http/|web/src/lib/(api|stores|player|desktop)/|desktop/src-tauri/src/)'
 # Paths that decide who may do what.
-auth_re='^(crates/neo-server/src/http/|crates/neo-server/src/(token|password|user_cmd|private|embed|datadir|config)\.rs$|crates/neo-(db/queries|core/src/db)/users\.rs$|web/src/lib/api/(client|transport|cover-cookie)\.ts$|web/src/lib/stores/session\.svelte\.ts$|desktop/src-tauri/(capabilities/|tauri[^/]*\.json$|src/)|book/src/auth\.md$)'
+auth_re='^(crates/neo-server/src/http/|crates/neo-server/src/(token|password|user_cmd|private|embed|datadir|config|roots)\.rs$|crates/neo-(db/queries|core/src/db)/users\.rs$|web/src/lib/api/(client|transport|cover-cookie)\.ts$|web/src/lib/stores/session\.svelte\.ts$|desktop/src-tauri/(capabilities/|tauri[^/]*\.json$|src/)|book/src/auth\.md$)'
 # Paths that store, migrate, copy, or delete user data.
-data_re='^(crates/neo-core/migrations/|crates/neo-core/src/db/|crates/neo-db(-sqlite|-postgres)?/|crates/neo-server/src/(import/|(migrate_cmd|backup|scan|embed|serve)\.rs$)|crates/neo-scanner/|book/src/(data-model|migration)\.md$)'
+data_re='^(crates/neo-core/migrations/|crates/neo-core/src/(db/|text\.rs$)|crates/neo-db(-sqlite|-postgres)?/|crates/neo-server/src/(import/|(migrate_cmd|backup|scan|embed|serve|roots)\.rs$)|crates/neo-scanner/|book/src/(data-model|migration)\.md$)'
 
 # Reads paths on stdin and prints the lenses they activate, in fixed order.
 lenses_for_paths() {
