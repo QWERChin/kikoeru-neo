@@ -60,7 +60,7 @@
 
 - 目标必须是一个不存在或者为空的目录。目标非空、目标里有正在运行的服务、或者目标和源目录重叠时，导入工具拒绝执行。比较重叠之前先解析符号链接。导入开始写之前，先在目标里用独占方式建一个 `.import-lock`，两个导入同时选中同一个空目录时，只有一个能继续，另一个什么都不写也不清理。导入结束（成功或清理完）后删掉这个文件。
 - 所有数据库写入在一个事务里完成。中途失败时，导入工具删掉它在目标里建的所有东西：目标原来不存在就删掉整个目录，原来是空目录就把它清空。这样一个只导入了一半的目录不会被误当成数据目录。清理只删导入工具自己会建的那几个名字，导入期间别的进程放进目标的文件不会被删。收到第一个 SIGINT 或 SIGTERM（比如 Ctrl-C 或 `docker stop`）时，导入工具取消导入：写入每 200 行或 200 张封面检查一次，事务回滚后按上面的规则清理目标。收到第二个信号时直接退出，来不及清理，这时按提示删掉目标目录再重新导入。被 SIGKILL 杀掉时也是这样。
-- 写完之后做结构检查：SQLite 的 `integrity_check`、`foreign_key_check`，以及每张表的行数和计划一致。检查不通过按失败处理。
+- 写完之后由 `import::write::verify()` 做结构与边界检查：运行 SQLite 的 `PRAGMA integrity_check`、`pragma_foreign_key_check`，核对写入库中的 API DTO 整数域（`tags.id`、`circles.id`、`works.id` 位于 `1..=MAX_SAFE_INTEGER`，`works.rate_count` 位于 `0..=u32::MAX`，`play_progress.position_ms` 位于 `0..=MAX_SAFE_INTEGER`，`reviews.rating` 位于 `1..=5` 且 `reviews.updated_at` 位于 `-MAX_SAFE_INTEGER..=MAX_SAFE_INTEGER`），确认每张表的行数与导入计划一致，并核对已导入封面数与计划一致。任何一项不通过都按失败处理并触发清理。
 - 导入完成并通过结构检查后，才把这个目录配置成服务的数据目录。
 - 需要重新导入时（比如修了映射规则），导入到另一个新目录。不清空正在使用的库。
 
@@ -96,6 +96,11 @@
 
 所有引用旧作品 ID 的地方（关联表、收藏、进度、`legacy_reviews`、封面文件名）都经过同一张对应表转换。
 
+规划阶段（`import::plan::build`）在写入前就对 API DTO 整数域和主键、唯一键冲突做完整校验，使 `--dry-run` 与实际导入产生完全一致的拒绝理由：
+
+- **DTO 整数域拒绝**：映射后的 `t_circle` ID 与 `t_tag` ID 必须落在正安全整数范围（`1..=2^53 - 1`），`t_work.rate_count` 必须落在 `0..=u32::MAX`，`t_review.updated_at`（回退 `created_at`）必须落在安全整数范围（`-(2^53 - 1)..=2^53 - 1`），`t_play_histroy` 的 `seconds` 换算为毫秒后必须有限且不超过 `2^53 - 1`。超出这些范围会直接拒绝导入，防止写入后序列化 API 时触发 500 错误。
+- **主键与唯一键冲突拒绝**：检测并拒绝 `t_circle` 合成 ID 与已有正数 ID 撞车或重复 ID、重复的 `t_va` ID、`t_tag` ID、`t_user` 用户名、重复的 `r_tag_work (work, tag_id)` 与 `r_va_work (work, va_id)`、重复的 `t_review (user, work)`（含 `t_review.work_id` 文本与整数归一化后的重复行）、重复的 `t_play_histroy (user, work)`，以及重复的作品编号与 NFC 归一化后的重复 `(root_id, dir)` 位置。
+
 旧库的 `root_folder` 是旧媒体库名。全量导入通过参数显式指定对应的新媒体库 ID，例如合成名称的 `--root Local=local --root Cloud=cloud`。有作品的 `root_folder` 没被映射时，导入失败并列出这些值。`--root` 里写了不存在的旧名字也算失败，因为这多半是拼错了。新 ID 的格式和配置里 `roots[].id` 的要求相同。
 
 导入工具为每个新 ID 写一行 `roots`，`display_name` 取旧的 `root_folder` 名字。启动服务前，配置里的 `[[roots]]` 要用同样的 ID。两个旧名字可以映射到同一个新 ID，但映射之后如果两部作品落在同一个媒体库的同一个目录里，导入拒绝执行。
@@ -115,7 +120,7 @@
 
 - 先写一行 `play_progress`，`track_id` 留空，`position_ms` 先记旧位置。这时前端显示“无法精确恢复”，不会把旧位置套到第一轨上。
 - 把 `queue[index]`、`seconds`、旧行标识，以及这部作品的时长表，写进 `import_pending`，`state = 'pending'`。`source` 是 `{legacy_row: {user_name, work_id}, item, seconds}`，`durations` 是合并后的时长表（`memo.duration` 加上 `t_track`，见“旧版本的表结构”）。
-- JSON 解析失败、没有 `queue` 或 `index`、`index` 越界、队列项没有 `title` 时，`import_pending.state` 记成 `unmatched`，`source` 改为 `{legacy_row, raw, reason}`，原始内容照样保存，并计入报告。能读出 `seconds` 时 `position_ms` 仍然记下。`seconds` 缺失、为负或不是数字时按 0 处理。
+- JSON 解析失败、没有 `queue` 或 `index`、`index` 越界、队列项没有 `title` 时，`import_pending.state` 记成 `unmatched`，`source` 改为 `{legacy_row, raw, reason}`，原始内容照样保存，并计入报告。能读出合法 `seconds` 时 `position_ms` 仍然记下。`seconds` 缺失、为负或不是有限数字时按 0 处理，但换算成毫秒后超过 `2^53 - 1`（`MAX_SAFE_INTEGER`）会作为整数域越界直接拒绝导入。
 
 ### 扫描之后补匹配
 
@@ -130,7 +135,7 @@
 - 一个候选都没有：保持 `pending`，下次扫描再试，因为文件可能还没出现（比如另一个位置还没扫描）。扫描摘要里单独计数。
 - 用户在新系统里已经播放过这部作品，或者清除了进度：记成 `superseded`，不覆盖新进度。判断方法是 `play_progress.track_id` 已经不为空，或者这一行已经不存在。导入只写空的 `track_id`，只有新系统的播放才会设置它，所以不需要比较时间。
 
-`memo` 里的时长在生成轨道时作为 `duration_ms` 的初始值（`duration_src = 'imported'`），让作品详情马上能显示时长。扫描器从 `works.extra.legacy_durations` 读它，所以没有播放历史的作品也有。这对 OpenList 上的作品尤其有用，因为它们要到第一次播放才会被探测。后台的 ffprobe 照常运行，结果会覆盖它，因为导入的时长不包含 codec 这些信息。
+`memo` 里的时长在生成轨道时作为 `duration_ms` 的初始值（`duration_src = 'imported'`），让作品详情马上能显示时长。扫描器从 `works.extra.legacy_durations` 读它，所以没有播放历史的作品也有。读取时会过滤非法值：秒数必须有限、非负，且乘以 1000 四舍五入后不超过安全整数上限（`MAX_SAFE_INTEGER` 毫秒），越界条目会被忽略而不写入损坏的时长。这对 OpenList 上的作品尤其有用，因为它们要到第一次播放才会被探测。后台的 ffprobe 照常运行，结果会覆盖它，因为导入的时长不包含 codec 这些信息。
 
 ## 路径的几条规则
 

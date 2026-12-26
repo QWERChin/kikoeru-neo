@@ -20,16 +20,16 @@ kikoeru-neo/
     webdav-client/     只读的 WebDAV 客户端
     neo-scanner/       扫描和元数据
     neo-media/         ffmpeg 调度、缓存
-    neo-server/        HTTP 服务和命令行（serve、user、import-legacy、backup）
+    neo-server/        HTTP 服务和命令行（serve、user、import-legacy、migrate、backup、db）
     neo-typegen/       导出 DTO 的 TypeScript 类型
   web/                 SvelteKit 前端
   desktop/             Tauri 桌面版，单独的 Cargo workspace
   contract/            接口合同的 JSON 样本
-  scripts/             基准、浸泡测试、sqlx 元数据、Docker 迁移、发布和 iOS 模拟器测试用的脚本
+  scripts/             基准、浸泡测试、sqlx 元数据、容器冒烟与迁移、依赖审计、发布和桌面/iOS 脚本及其测试
   book/                这本设计书
 ```
 
-OpenList 的 API 客户端和限流在单独的仓库 `chinrw/openlist-client` 里，根目录的 `Cargo.toml` 按 `rev` 固定它，改它要先改那个仓库，再移动这里的 `rev`。
+OpenList 的 API 客户端和限流在单独的仓库 `chinrw/openlist-client` 里，根目录的 `Cargo.toml` 按 `rev`（当前为 `2cc58a4fdd6e8fb035d98c880bf68bfd9bf4a1e6`）固定它，改它要先改那个仓库，再移动这里的 `rev`。
 
 ## 开发环境
 
@@ -49,7 +49,7 @@ cd web && pnpm install --frozen-lockfile && pnpm check && pnpm test && pnpm buil
 
 开发环境提供固定在 `flake.lock` 中的 Rust 工具链、mdBook、Node 22、pnpm 和验证导出类型用的 TypeScript。`neo-typegen` 从仓库根目录运行时，把类型写到 `web/src/lib/api/types/`，每个类型一个文件，再写一个重新导出全部类型的 `index.ts`。前端的 `pnpm check`、`pnpm test` 和 `pnpm build` 会先通过 `pnpm gen:types` 重新生成这些文件。也可以传入输出目录，例如 `cargo run --locked -p neo-typegen -- /tmp/neo-types`。导出文件由构建生成，不手工维护，也不提交。
 
-`.cargo/config.toml` 让 Linux 上直接运行的 cargo 用 mold 链接，开发环境提供这个工具。Nix 包用 crane 构建，源码里不带 `.cargo/`，所以用默认的链接器，不需要 mold。release 用完整的 LTO（`lto = "fat"`），`codegen-units` 为 1。这样用较长的链接时间换取较小的产物，发布包还去掉符号表（`strip = "symbols"`）。panic 时日志里的出错消息和代码位置（文件和行号）不靠符号表，照样有。去掉之后 `RUST_BACKTRACE=1` 打出的调用链和 perf、gdb 只剩地址，要查这类问题时，在本地用同一个提交构建一份不去符号的二进制。开发构建保留默认的增量编译和代码生成单元数量。在 Nix 开发环境外运行 cargo 时，也需要让 `mold` 在 PATH 中可用。这包括在 `desktop/src-tauri` 里直接构建桌面版，因为 cargo 会读到仓库根目录的 `.cargo/config.toml`。
+`.cargo/config.toml` 让 Linux 上直接运行的 cargo 用 mold 链接，开发环境提供这个工具。Nix 包用 crane 构建，源码里不带 `.cargo/`，所以用默认的链接器，不需要 mold。release 用完整的 LTO（`lto = "fat"`），`codegen-units` 为 1。这样用较长的链接时间换取较小的产物，发布包还去掉符号表（`strip = "symbols"`）。panic 时日志里的出错消息和代码位置（文件和行号）不靠符号表，照样有。去掉之后 `RUST_BACKTRACE=1` 打出的调用链和 perf、gdb 只剩地址，要查这类问题时，在本地用同一个提交构建一份不去符号的二进制。开发构建保留默认的增量编译和代码生成单元数量，但根 `Cargo.toml` 为 `argon2` 与 `blake2` 设置 `opt-level = 3`（避免调试构建下的密码哈希拖慢认证测试），并为 `tikv-jemalloc-sys` 设置 `opt-level = 1`（见[分配器版本与移植边界](allocator-sources.md)）。在 Nix 开发环境外运行 cargo 时，也需要让 `mold` 在 PATH 中可用。这包括在 `desktop/src-tauri` 里直接构建桌面版，因为 cargo 会读到仓库根目录的 `.cargo/config.toml`。
 
 开发环境里还有 sqlx-cli 和 PostgreSQL。共享业务查询写在 `crates/neo-db/queries/` 里，迁移、复制和后端专用语句的例外见[数据模型](data-model.md#存储层的代码结构)。共享查询被编译两次，所以有两份离线元数据：`crates/neo-db-sqlite/.sqlx/` 和 `crates/neo-db-postgres/.sqlx/`。`query!` 宏在没有设置 `DATABASE_URL`（SQLite）和 `PG_DATABASE_URL`（PostgreSQL）时读它们，平时开发不需要数据库。改了查询或者迁移之后，重新生成这两份并一起提交：
 
@@ -152,20 +152,21 @@ NixOS 模块管理服务账号、只读配置、数据目录和 systemd 单元�
 
 ### 已有的防护
 
-- **token。** API token 只能放在 `Authorization` 头里，媒体 token 只能放在 `?token=` 里（封面另外接受 cookie `kikoeru-media` 和 HTTPS 下的 `__Secure-kikoeru-media`，地址里平时因此不带 token），并且只在只读的媒体接口上有效，规则见[认证](auth.md)。每个请求都重新读用户行并比较 `token_version`，删除用户、改密码马上生效。日志里的 URL 去掉了 `token` 参数。
+- **token。** API token 只能放在 `Authorization` 头里，媒体 token 只能放在 `?token=` 里（封面另外接受 cookie `kikoeru-media` 和 HTTPS 下的 `__Secure-kikoeru-media`，地址里平时因此不带 token），并且只在只读的媒体接口上有效，规则见[认证](auth.md)。`CoverUser` 提取器对每个封面 cookie 名最多检查 2 个值并去重，防止重复或伪造 cookie 放大 JWT 验签与查库开销。`Tokens::issue` 的过期时间采用饱和算术，避免溢出。每个请求都重新读用户行并比较 `token_version`，删除用户、改密码马上生效。日志里的 URL 去掉了 `token` 参数。
 - **登录。** 每个来源在当前和上一分钟窗口累计达到 10 次失败后暂时拒绝，按用户名的失败只延迟不拒绝，所以别人猜错一个用户名的密码不会把那个用户锁在外面。
 - **CSP。** 页面的策略由前端构建写进页面的 `<meta http-equiv>`（`web/vite.config.ts` 里 SvelteKit 的 `csp`，哈希模式）：脚本只能来自本服务和 SvelteKit 启动脚本的哈希，另外允许 `'wasm-unsafe-eval'` 给 JASSUB 编译 WebAssembly，`blob:` 给 hls.js 的 worker 和 MSE 播放，`ipc:` 和 `http://ipc.localhost` 给桌面版外壳的 IPC。样式保留 `'unsafe-inline'`，因为 Svelte 和 Vidstack 都写内联的 `style` 属性。页面和静态文件的响应头只加 `frame-ancestors 'none'`，因为 meta 里写不了它，响应头里更严的策略还会作用到 JASSUB 的 worker 上。API 的回答和媒体库里的文件带 `default-src 'none'; frame-ancestors 'none'`，所以单独打开媒体库里的一个文件也不会执行或加载任何东西。PDF 例外，只带 `frame-ancestors 'none'`，因为浏览器的 PDF 阅读器算插件，会被 `default-src 'none'` 挡住。
 - **响应头。** 所有响应都带 `X-Frame-Options: DENY` 和 CSP 的 `frame-ancestors 'none'`，局域网里别的网页不能把应用嵌进去诱导管理员点击。`Referrer-Policy: no-referrer` 让带媒体 token 的地址不会出现在 Referer 里。没有自己缓存规则的 API 回答都带 `Cache-Control: no-store`，其中包括登录和换媒体 token 的回答。
-- **路径。** 本地媒体库用 `openat2` 的 `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS` 打开文件，`openat2` 不可用时逐段带 `O_NOFOLLOW` 打开，符号链接都不跟随。OpenList 和 WebDAV 返回的名字里有 `..`、`/`、`\` 或 NUL 时拒绝。缓存文件名是摘要，HLS 分片只接受 `seg-NNNNN.ts`，字体和字幕按数据库 ID 取，打包下载的条目名去掉了 `..` 和控制字符。
+- **路径与数据目录。** 本地媒体库用 `openat2` 的 `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS` 打开文件，`openat2` 不可用时逐段带 `O_NOFOLLOW` 打开，符号链接都不跟随。`DataDir::prepare` 创建或打开 `neo.sqlite3` 以及 `DataDir::clear_tmp` 清理 `cache/tmp` 均通过 `O_NOFOLLOW` 与符号链接检查拒绝符号链接，避免借数据目录中的链接读写外部文件。OpenList 和 WebDAV 返回的名字里有 `..`、`/`、`\` 或 NUL 时拒绝，WebDAV 列表响应还严格校验 `href` 权威段与反斜杠，并将 XML 嵌套深度限制在 64 层以内。缓存文件名是摘要，HLS 分片除只接受 `seg-NNNNN.ts` 外，还在进程内（`IssuedSets`）把已签发的 `{set}` 绑定到对应轨道身份，拒绝跨轨道集合标识。字体和字幕按数据库 ID 取，打包下载的条目名去掉了 `..` 和控制字符。
+- **远端元数据与封面。** DLsite 重定向策略强制协议、主机与端口的完整来源隔离。远端元数据 JSON/HTML 流式读取上限为 4 MiB，远端与目录封面大小上限为 32 MiB，封面落盘校验和缩略图解码均限制像素单边不超过 16384 且解码内存不超过 256 MiB，拒绝解压炸弹。
 - **ffmpeg。** 只用参数数组启动，不经过 shell。输入总是 `-protocol_whitelist file` 加单文件格式的白名单，远端文件先复制到 `cache/tmp/` 再交给 ffmpeg，所以文件名和内容都不能让它去读别的文件或网址。
 - **远端文件。** 浏览器拿不到 OpenList 的直链，文件经本服务转发，`Content-Type` 由本服务决定。客户端 60 秒不读数据就断开转发，放出这个媒体库的传输名额，所以暂停的播放器不会占住名额。
 - **OpenList 给的直链。** 直链来自 OpenList 的回答，openlist-client 从 v0.4.0 起不连本机回环、链路本地和 `0.0.0.0/8` 的地址，重定向的每一跳和解析出的地址都检查。OpenList 自己的地址和端口除外，因为本机存储的直链指回 OpenList。这样即使 OpenList 被人控制，也不能借本服务读这台机器上别的服务或者云主机的元数据接口。
 
 ### 已知边界
 
-管理员能够选择后端可读目录和内网地址，属于可信主体。应用没有按用户隔离媒体库的权限，也没有完整的入口请求超时和连接数限制。OpenList 直链仍允许局域网目标，元数据来源响应没有统一大小上限，这些都需要部署层的权限和网络边界约束。
+管理员能够选择后端可读目录和内网地址，属于可信主体。应用没有按用户隔离媒体库的权限，也没有完整的入口请求超时和连接数限制。OpenList 直链仍允许局域网目标，网络边界和入口限流仍需部署层的权限与反向代理配置配合。
 
-Rust 依赖通告的不适用项和理由保存在 `.cargo/audit.toml`，前端的不适用项保存在 `scripts/pnpm-audit-exceptions.json` 中。前端通过 `python3 scripts/pnpm-audit.py` 审计全部依赖，不使用 pnpm 的全局忽略列表。每项例外必须记录通告 ID、漏洞包的确切版本、引入它的依赖及确切版本、已评估的依赖路径、理由和到期日。到期日按 UTC 日期检查，到期当天即失效。版本变化、新的引入路径、例外到期和新的通告都会让检查失败，不能只因通告 ID 相同而继续放行。前端运行时依赖也在 `devDependencies` 中，不能用 `pnpm audit --prod` 跳过它们。安全边界的变更需要对应的回归测试，不能从一次部署的信任假设推导一般保证。
+Rust 依赖通告的不适用项和理由保存在 `.cargo/audit.toml`，前端的不适用项保存在 `scripts/pnpm-audit-exceptions.json` 中。`Advisories` 工作流（`.github/workflows/audit.yml`）分别对根 `Cargo.lock` 与 `desktop/src-tauri/Cargo.lock` 运行 `cargo audit`，并运行 `python3 scripts/pnpm-audit.py` 审计前端全部依赖。当前 `.cargo/audit.toml` 仅忽略三条由 `jsonwebtoken` 的 `rust_crypto` 特性间接引入、但因 `neo-server` 仅使用 HS256 对称签名而从不加载对应密钥的通告：`RUSTSEC-2023-0071`（`rsa`）、`RUSTSEC-2026-0387`（`crypto-bigint`）和 `RUSTSEC-2026-0620`（`curve25519-dalek`）。前端当前所有依赖均无生效例外，`scripts/pnpm-audit-exceptions.json` 为空列表（`[]`）。前端审计不使用 pnpm 的全局忽略列表，每项例外必须记录通告 ID、漏洞包的确切版本、引入它的依赖及确切版本、已评估的依赖路径、理由和到期日。到期日按 UTC 日期检查，到期当天即失效。版本变化、新的引入路径、例外到期和新的通告都会让检查失败，不能只因通告 ID 相同而继续放行。前端运行时依赖也在 `devDependencies` 中，不能用 `pnpm audit --prod` 跳过它们。安全边界的变更需要对应的回归测试，不能从一次部署的信任假设推导一般保证。
 
 更新依赖后，如果原通告已不在审计结果中，检查会要求删除失效例外。运行 `python3 scripts/pnpm-audit.py --prune` 会在完整审计通过后只删除这些例外，不更新依赖、不增加覆盖项，也不延长到期日。CI 运行只读检查，不自动修改或提交源码。依赖升级时应先完成清理，再一并提交锁文件和例外记录。审计接口错误或无法解析的结果会让检查失败，不能据此清理例外。
 

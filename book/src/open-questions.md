@@ -22,7 +22,7 @@
 | 评分和短评 | 评分为 1 到 5 星整数，短评最多 2000 个字符，只有本人可见。已评价作品有单独的页面。 | [接口合同](contract.md#评分和短评) |
 | HTTP | 支持纯 HTTP 下的核心功能。Service Worker 和离线打开需要安全上下文，网络上的凭据保护由部署者选择 HTTPS 实现。 | [前端设计](frontend.md#纯-http-访问) |
 | 桌面应用 | 连接服务器与本机媒体库共用前端。本机模式打包后端和 ffmpeg，macOS 提供 Apple Silicon 构建，Windows 提供安装包，Linux 尽力支持。 | [桌面版](desktop.md) |
-| 发布 | Docker 按版本号发布，不使用 `latest`。桌面安装包目前没有开发者证书签名，验证缺口不能由构建成功代替。 | [构建与部署](deployment.md#发布)、[桌面版](desktop.md#构建和发布) |
+| 发布 | Docker 按版本号发布，不使用 `latest`，GitHub Release 同步发布 x86_64 静态单文件服务端。桌面安装包目前没有开发者证书签名，验证缺口不能由构建成功代替。 | [构建与部署](deployment.md#发布)、[桌面版](desktop.md#构建和发布) |
 
 ## 开放问题
 
