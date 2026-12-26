@@ -40,9 +40,9 @@ CREATE TABLE root_settings (                -- 界面添加的媒体库，见接
 
 `root_settings.settings` 的远端设置可带 `password_version`，它与地址在同一行提交，只引用密码文件，不包含密码明文。缺少版本号的旧行继续使用未版本化的文件，因此不需要 schema 迁移。发布、回收和崩溃恢复顺序见[配置与持久状态](config.md#媒体库密码的发布与回收)。
 
-媒体库增删改事务在 PostgreSQL 上持有事务级 advisory lock，密码回收等待同一把锁后，在 `READ COMMITTED` 事务内读取引用。SQLite 继续使用单写连接与回收检查点排序。
+媒体库增删改事务（`insert_stored`、`update_stored`、`remove_stored`）和密码回收事务（`list_stored_for_cleanup`）在 PostgreSQL 上都在事务第一条语句调用 `lock_stored_roots`，先将事务切换到 `READ COMMITTED`，再获取同一把事务级 advisory lock（`pg_advisory_xact_lock`）。如果不在取锁前切换隔离级别，写连接默认的 `SERIALIZABLE` 会在锁查询本身冻结快照，导致后到的事务看不到前一个持锁者刚提交的变更。SQLite 继续使用单写连接与回收检查点排序。
 
-`source_version` 在媒体库位置更新的同一事务里递增，并清除目录摘要、探测结果和响度分析。缓存键和探测任务的去重键包含这个版本，探测及分析写回时也核对它，避免旧来源的在途任务覆盖新结果。提交确认丢失后重试更新时，新位置只要与已提交设置或当前客户端任一位置不同，仍递增版本并清除这些结果。导入的时长仍按文件变化时的规则保留，轨道 ID 和用户进度不变。
+`source_version` 在媒体库位置更新（`update_stored`）或删除后以同一 ID 重建媒体库（`insert_stored` 复用残留 `roots` 行，并将 `status` 重置为 `'unknown'`）的同一事务里递增，并调用 `invalidate_root_media` 清除该媒体库下所有轨道的探测结果、删除 `track_analysis`，同时清空 `work_locations` 的 `listing_hash` 和 `listed_at`。缓存键、探测任务去重键以及分析任务去重键（`analysis:{track_id}:{source_version}`）都包含这个版本，探测及分析写回时也核对它，避免旧来源的在途任务覆盖新结果，也让重建或迁址后的媒体库在完整列举前不会触发陈旧的进度补匹配。提交确认丢失后重试更新时，新位置只要与已提交设置或当前客户端任一位置不同，仍递增版本并执行同样的失效清理。导入的时长仍按文件变化时的规则保留，轨道 ID 和用户进度不变。
 
 `last_scan_end_at` 是上一次扫描结束的时间，自动扫描从它开始算间隔。不从 `tasks` 表里算，是因为结束的任务会被清理。
 
@@ -164,10 +164,10 @@ CREATE TABLE track_analysis (
 - 两个位置里相对路径相同、大小也相同的文件视为同一个文件，只显示一份，另一条的 `duplicate_of` 指向保留的那条。保留的优先顺序：本地媒体库优先于 OpenList 和 WebDAV，其余按媒体库的顺序。
 - 路径相同但大小不同，或者路径不同的文件都显示。比如一个位置有 `mp3/`，另一个位置有 `wav/`，详情页里就同时看到这两个文件夹。
 - 两个位置都有、但顶层目录名不同的情况（比如 `mp3版/` 和 `MP3/`）当前不自动识别为同一个文件夹，按两个文件夹显示。
-- 保留的那条所在的位置缺失时，下一次扫描把 `duplicate_of` 指向它的另一条提升为保留的那条，播放进度里的 `track_id` 一并改过去。
+- 保留的那条所在的位置缺失时，下一次扫描把 `duplicate_of` 指向它的另一条提升为保留的那条，播放进度里的 `track_id` 一并改过去。即使同一文件的所有副本都已缺失，去重（`dedupe_work`）仍按媒体库优先级确定性地选出一条保留并隐藏其余副本，避免作品详情页出现重复条目。
 - 扫描隐藏一条时，指向它的播放进度改指保留的那条。正在播放的队列不会跟着扫描更新，之后的进度上报和播完上报仍可能带着被隐藏的那条，后端在写入的同一条语句里把它换成保留的那条，判断“分组最后一轨”时也按保留的那条算。否则详情页找不到这条轨道，续播会退回分组开头。扫描进行中，保留的那条可能已经换了大小或被标记缺失，而去重还没重算，所以只有两条仍然路径相同、大小相同、保留的那条也还在时才换，否则进度留在播放器实际播的那条上。
 
-作品详情的摘要、轨道和其他组成部分在同一个只读事务里读取，整个响应来自同一个快照。扫描在读取期间提交去重和进度迁移时，详情不能混用迁移前的进度和迁移后的轨道列表，否则续播仍会找不到进度指向的轨道。
+作品列表分页（`works::page`）在单个只读事务里执行本页查询与总数统计，确保 `items` 和 `total` 来自同一个快照。当请求第 1 页（`offset == 0`）且返回行数少于 `limit` 时，本页已包含全部匹配结果，直接跳过 `COUNT(*)` 查询。作品详情（`detail::get`）同样在同一个只读事务里读取摘要、轨道和其他组成部分，一次最多取 `MAX_TRACKS + 1` 条轨道，未超限时也不再单独跑 `COUNT(*)`。扫描在读取期间提交去重和进度迁移时，详情不能混用迁移前的进度和迁移后的轨道列表，否则续播仍会找不到进度指向的轨道。
 
 `size` 或 `mtime` 变了，就清空 `duration_ms`（除非来自导入）、`probe`，让后台任务重新探测，同时让依赖这个文件的缓存失效。`mtime` 为 `NULL` 的远端文件，缓存按保守的有效期失效，并提供手动刷新。
 
@@ -241,7 +241,7 @@ CREATE TABLE user_settings (           -- GET/PUT /api/me/settings，没有行�
 
 `legacy_reviews` 是旧 `t_review` 的原样存档，导入之后不再修改。界面读写的评分和短评在 `reviews`：导入时把旧记录里有效的评分和短评复制过去，之后只改 `reviews`。加上 `reviews` 的数据库迁移按同样的规则从已经导入的 `legacy_reviews` 补一遍，这些行的 `updated_at` 为空，因为 `legacy_reviews` 没有保存时间。分开存是因为旧记录里大多只有 `marked` 这样的收听状态，它们已经变成了收藏和进度，不该算作评价。
 
-`track_id` 指向的轨道被标记缺失时，进度保留不变。轨道被物理清理时，清理命令先把相关进度的 `track_id` 置空。
+`track_id` 指向的轨道被标记缺失时，进度保留不变。物理清理缺失位置（`edit::cleanup`）时，先将指向该位置轨道的待匹配 `import_pending` 标为 `superseded`，再为被 `play_progress` 或其他位置 `duplicate_of` 引用的轨道查找同一作品其他位置里相对路径与大小相同的存活副本（优先未缺失和非重复副本）。存在存活副本时，将胜出副本提升为保留轨道（清空其 `duplicate_of`），把其余存活副本的 `duplicate_of` 与相关播放进度的 `track_id` 迁移过去，保持去重完整且进度仍可续播。只有在没有任何存活副本时，才把剩余的 `play_progress.track_id` 和 `duplicate_of` 置空再删除轨道和位置。
 
 ### 服务器设置
 
@@ -315,7 +315,7 @@ CREATE UNIQUE INDEX tasks_active_dedupe ON tasks (dedupe_key)
 
 状态转换只有这几条：`queued → running → done | failed | cancelled`，`queued → cancelled`。服务启动时，上次留下的 `running` 改成 `interrupted`，`queued` 重新交给调度器继续排队。不把丢失的任务当成成功。
 
-PostgreSQL 入队事务在提交前读取 `pg_current_xact_id()`，保留完整的 `xid8`。提交遇到连接或协议错误而结果不确定时，`submit` 在返回前等待确认，期间调用方仍持有准入锁，扫描来源不能被并发修改。确认前不把原任务闭包登记到按任务 ID 索引的运行器表。任务行暂时不可见不能证明回滚，未提交的序列推进也可能因数据库崩溃而丢失，因此不能用行是否存在来判断原事务的结果。
+PostgreSQL 入队事务（包括单条 `enqueue` 和扫描批量提交探测使用的 `enqueue_batch`）在提交前读取 `pg_current_xact_id()`，保留完整的 `xid8`。提交遇到连接或协议错误而结果不确定时，`submit`（或 `submit_batch`）在返回前等待确认，期间调用方仍持有准入锁，扫描来源不能被并发修改。确认前不把原任务闭包登记到按任务 ID 索引的运行器表。任务行暂时不可见不能证明回滚，未提交的序列推进也可能因数据库崩溃而丢失，因此不能用行是否存在来判断原事务的结果。
 
 调度器从独立的读连接查询 `pg_xact_status(xid)`，每次查询都在原事务之外运行。事务仍在进行、状态为 `NULL` 或数据库暂时不可用时，沿用状态写入从 100 毫秒开始的退避策略，但整个确认过程最多等待 5 秒。确认 `committed` 后登记正常运行器，返回成功且 `created: true`，再由运行器的条件更新检查任务是否仍可执行。确认 `aborted` 时丢弃闭包并返回原数据库错误，不访问可能已被其他任务复用的 ID。超时或停服时仍未确认的，丢弃闭包，记录原错误并返回，不再后台保留或运行它。带去重键和不带去重键的任务都适用，SQLite 的入队行为不变。
 
@@ -397,11 +397,13 @@ API 里的 `Progress` 按这张表算：`finished` 就是 `finished_at` 非空�
 
 SQL 只用两边都接受的写法：占位符写成 `$1`，标志用 `TRUE` 和 `FALSE`，可空值的相等比较用 `IS NOT DISTINCT FROM`，覆盖写入用 `ON CONFLICT ... DO UPDATE`，新行的 ID 用 `RETURNING` 取。SQLite 的 `LIKE` 不区分 ASCII 大小写，PostgreSQL 区分，所以搜索时列一侧先 `lower()`。SQLite 的 `lower()` 和 PostgreSQL 在 `COLLATE "C"` 下的 `lower()` 都只转 ASCII 字母，搜索词在 Rust 里用 `to_ascii_lowercase()` 按同样的规则转，不写 `lower($1)`：参数没有列的排序规则，PostgreSQL 会按数据库默认的排序规则转，默认值不是 C 时连全角字母也会转，原样输入的标题反而搜不到。PostgreSQL 要能推断出每个参数的类型，参数第一次出现不能是 `$1 IS NULL` 这种形式。
 
+PostgreSQL 的 `TEXT` 列禁止包含空字符 `U+0000`（会返回 SQLSTATE `22021`），而 SQLite 允许写入。为了保持双后端行为一致并防止 `db copy` 从 SQLite 复制到 PostgreSQL 时失败，`neo_core::text::contains_nul` 在 API 边界统一以 400 拒绝包含 `U+0000` 的用户输入文本（涵盖短评正文、播放进度 `group_path`、作品列表筛选参数 `q`、`va` 和 `root`，元数据编辑则拒绝全部控制字符）。
+
 PostgreSQL 的迁移从版本 9 开始，`0009_baseline.sql` 一次建出 SQLite 走完 0001 到 0009 之后的表结构。之后每个迁移在 `migrations/sqlite/` 和 `migrations/postgres/` 各写一份，用同一个编号，所以同一个版本号在两边代表同一个表结构。`neo-db` 的 `pg_schema` 测试分别跑两边的迁移，比较表、列的顺序、类型、可空、默认值、主键、唯一约束、索引和外键，只改了一边就会失败。部分索引只比较是不是部分索引，条件在两边写法不同，所以另有一个测试在两边执行同样的插入，确认 `tasks_active_dedupe` 的效果一样。`CHECK` 约束不在比较之内。
 
 PostgreSQL 上的连接和 SQLite 的安排一样：一个只有 1 个连接的写连接池，一个 4 个连接的只读池。写连接把默认隔离级别设成 `SERIALIZABLE`，所以先读后写的事务在两边得到同样的保证，比如“最后一个管理员不能删”这类检查不会和别的写入交错。只读池设成 `REPEATABLE READ, READ ONLY`，一个读事务里的几条查询看到同一个快照，例如数据库复制在一个只读快照中读取多张关联表，不会把不同提交时点的数据拼在一起。和 SQLite 不同，`db copy`、`user` 命令这类别的进程也可能同时写，事务提交时可能因为冲突失败，SQLSTATE 是 `40001` 或 `40P01`。`neo_core::db::is_busy` 把它们和 `SQLITE_BUSY` 同样对待，所以走 `retry_busy` 的写入在两边都会重试。
 
-这些测试需要一个用完即删的 PostgreSQL 17 或更新的版本。`KIKOERU_TEST_PG` 指向它，用户要有建库权限，每个测试建一个自己的库。测试库的默认排序规则是内置的 `C.UTF-8`，它和真实服务器常用的 locale 一样会转换非 ASCII 字母的大小写，依赖数据库默认排序规则而不是列的 `COLLATE "C"` 的 SQL 在测试里就会出错。`neo-db` 和 `neo-scanner` 的数据库测试通过 `neo_db::testing::open()` 拿到数据库，设置了 `KIKOERU_TEST_BACKEND=postgres` 时它在 `KIKOERU_TEST_PG` 上建库，否则在临时目录里建 SQLite，所以这些测试可以切换后端。`nix flake check` 的 `rust-test-pg` 在构建沙箱里启动一个只监听 Unix socket 的服务器，只运行 `db`、`legacy_state`、`pg_schema`、`db_copy`、`tasks`、`scan` 和 `metadata` 目标，不包含全部可切换后端的测试，覆盖缺口见[测试与验证](testing.md)。本地可以用开发环境里的 `initdb` 和 `pg_ctl` 起一个，再运行 `KIKOERU_TEST_BACKEND=postgres cargo test -p neo-db -p neo-scanner -- --include-ignored`。只有 SQLite 才有的测试（比如 `PRAGMA` 设置、`VACUUM INTO`）直接用 `Db::open_sqlite`，不随这个变量切换。
+这些测试需要一个用完即删的 PostgreSQL 17 或更新的版本。`KIKOERU_TEST_PG` 指向它，用户要有建库权限，每个测试建一个自己的库。测试库的默认排序规则是内置的 `C.UTF-8`，它和真实服务器常用的 locale 一样会转换非 ASCII 字母的大小写，依赖数据库默认排序规则而不是列的 `COLLATE "C"` 的 SQL 在测试里就会出错。`neo-db` 和 `neo-scanner` 的数据库测试通过 `neo_db::testing::open()` 拿到数据库，设置了 `KIKOERU_TEST_BACKEND=postgres` 时它在 `KIKOERU_TEST_PG` 上建库，否则在临时目录里建 SQLite，所以这些测试可以切换后端。`nix flake check` 的 `rust-test-pg` 在构建沙箱里启动一个只监听 Unix socket 的服务器，只运行 `db`、`legacy_state`、`pg_schema`、`db_copy`、`tasks`、`scan`、`metadata` 和 `password_cleanup` 目标，不包含全部可切换后端的测试，覆盖缺口见[测试与验证](testing.md)。本地可以用开发环境里的 `initdb` 和 `pg_ctl` 起一个，再运行 `KIKOERU_TEST_BACKEND=postgres cargo test -p neo-db -p neo-scanner -- --include-ignored`。只有 SQLite 才有的测试（比如 `PRAGMA` 设置、`VACUUM INTO`）直接用 `Db::open_sqlite`，不随这个变量切换。
 
 ### 存储层的代码结构
 
@@ -416,7 +418,7 @@ PostgreSQL 上的连接和 SQLite 的安排一样：一个只有 1 个连接的�
 
 ### 在两种数据库之间复制
 
-`neo_core::db::copy` 按 `TABLES` 里的顺序逐表复制，父表在前，所以每个外键在写入时都能找到它指向的行。`tracks.duplicate_of` 可能指向 ID 更大的行，复制时先写成 NULL，整张表写完后再补上。每张表按主键顺序流式读出，每 500 行写一次，最宽的表一次绑定 7000 个值，低于 SQLite 的 32766 和 PostgreSQL 的 65535。源在 SQLite 上是一个读事务，在 PostgreSQL 上是 `REPEATABLE READ READ ONLY` 事务，两者都只看到同一时刻的快照。目标的全部写入在一个事务里，每张表写完后用 `COUNT(*)` 核对行数。写入 PostgreSQL 后把每个 identity 序列推到最大 ID 之后。`TABLES` 由单元测试对照迁移后的 SQLite 表结构检查，加了列而忘了改它时测试失败。
+`neo_core::db::copy` 按 `TABLES` 里的顺序逐表复制，父表在前，所以每个外键在写入时都能找到它指向的行。`tracks.duplicate_of` 可能指向 ID 更大的行，复制时先写成 NULL，整张表写完后再补上。每张表按主键顺序流式读出，每 500 行写一次，最宽的表一次绑定 7000 个值，低于 SQLite 的 32766 和 PostgreSQL 的 65535。源在 SQLite 上是一个读事务，在 PostgreSQL 上是 `REPEATABLE READ READ ONLY` 事务，两者都只看到同一时刻的快照。目标的全部写入在一个事务里（PostgreSQL 目标通过 `pg_try_advisory_xact_lock` 互斥并发复制并在锁内复核空库），每张表写完后用 `COUNT(*)` 核对行数。写完后按源库曾分配过的最大 ID（含已删除行对应的序列高水位）同步推进 SQLite 的 `sqlite_sequence` 或 PostgreSQL 的 identity 序列，确保复制后仍不复用旧 ID。`TABLES` 由单元测试对照迁移后的 SQLite 表结构检查，加了列而忘了改它时测试失败。
 
 ## 迁移规则
 

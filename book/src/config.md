@@ -23,6 +23,19 @@ NixOS 模块的命令包装器默认设置配置路径和数据目录，确保�
 
 服务只在启动时读取文件配置，不回写文件。界面媒体库和元数据代理是数据库中的可变状态，修改通过对应接口生效。`public_url` 当前没有功能消费者，媒体和 HLS 链接是相对地址，不能把该字段当成网络入口配置。
 
+### 文件字段与环境变量
+
+| 范围 | 字段或变量 | 默认值与约束 |
+|---|---|---|
+| 路径与覆盖 | `KIKOERU_DATA_DIR`、`KIKOERU_CONFIG`、`KIKOERU_LISTEN`、`KIKOERU_DATABASE_URL`、`RUST_LOG` | 空字符串视作未设置。`KIKOERU_LISTEN` 覆盖 `listen` 并在与文件值不同时记 WARN，`KIKOERU_DATABASE_URL` 覆盖 `database.url`，`RUST_LOG` 覆盖 `log.level` |
+| 顶层配置 | `listen`、`public_url`、`trusted_proxies` | `listen` 默认 `127.0.0.1:8888`，`public_url` 可选且只接受 `http`/`https`，`trusted_proxies` 默认空列表且只接受 IP 地址 |
+| `[database]` | `url` | 可选，仅接受 `postgres://` 或 `postgresql://`，留空则使用数据目录中的 SQLite |
+| `[[roots]]` | `id`、`display_name`、`type`、`watch`、`auto_scan_interval` 及后端字段 | `id` 在文件内唯一且仅含 ASCII 字母、数字、`-` 和 `_`。`local` 需绝对 `path`，`openlist` 与 `webdav` 需 `url`、`base_path`、`username` 和 `password_file`，默认 `list_concurrency = 4`（`openlist` 另默认 `link_rate = 1.0`）。仅 `local` 允许 `watch = true`（`serve` 默认关闭，桌面 `embed::start` 默认开启）。`auto_scan_interval` 本地为 5 分钟至 30 天，远端为 30 分钟至 30 天 |
+| `[media]` | `heavy_jobs`、`light_jobs`、`job_timeout`、`queue_limit`、`ffmpeg`、`ffprobe`、`video_transcode` | 默认 `heavy_jobs = 1`、`light_jobs = 4`、`job_timeout = "2h"`、`queue_limit = 32`、`video_transcode = true`，`ffmpeg` 与 `ffprobe` 默认按 `PATH` 查找（显式填写必须为绝对路径） |
+| `[cache]` | `max_bytes`、`min_free_bytes` | 默认分别为 `20GB` 和 `5GB`，支持非负整数字节以及十进制或二进制大小单位 |
+| `[log]` | `level` | 默认 `info`，接受 `trace`、`debug`、`info`、`warn`、`error` |
+| `[metadata]` | `source`、`dlsite_url`、`fallback`、`asmr_one_urls`、`hvdb`、`hvdb_url` | 默认 `source = "dlsite"`、`fallback = "none"`、`hvdb = false`，其余地址覆盖项仅供测试使用且必须为 `http`/`https` |
+
 ## 数据库选择
 
 未配置数据库地址时，状态使用数据目录中的 SQLite。服务器支持 PostgreSQL URL，配置层只接受 `postgres://` 和 `postgresql://`。数据库连接的错误输出必须隐藏密码。桌面嵌入入口忽略 PostgreSQL 设置，始终使用本机 SQLite，见[桌面版](desktop.md)。
@@ -46,29 +59,32 @@ $KIKOERU_DATA_DIR/
     tmp/               生成中的临时文件，启动时清空
 ```
 
-服务新建的目录权限是 `0700`，数据库文件是 `0600`，SQLite 的 `-wal` 和 `-shm` 文件沿用数据库的权限。签名密钥由 `serve` 首次启动时生成：先用 `O_EXCL` 和 `0600` 新建一个这次调用独有的临时文件写入，再用硬链接发布成 `jwt.key`。硬链接在 `jwt.key` 已经存在时会失败，不会覆盖，所以两个进程同时首次启动时，后到的那个会放弃自己的密钥，改读先发布的那个，两边签名用的始终是磁盘上那一份。密钥也从来不会对其他用户可读。启动时检查这些权限，下面任何一种情况都让服务拒绝启动，错误信息里写出路径和实际权限：
+服务新建的目录权限是 `0700`，数据库文件是 `0600`，SQLite 的 `-wal` 和 `-shm` 文件沿用数据库的权限。`DataDir::prepare_for` 只在使用 SQLite 时创建 `neo.sqlite3`，避免 PostgreSQL 部署的数据目录里出现空 SQLite 文件而被备份或合并误认。签名密钥由 `serve` 首次启动时生成：先用 `O_EXCL` 和 `0600` 新建一个这次调用独有的临时文件写入，再用硬链接发布成 `jwt.key`。硬链接在 `jwt.key` 已经存在时会失败，不会覆盖，所以两个进程同时首次启动时，后到的那个会放弃自己的密钥，改读先发布的那个，两边签名用的始终是磁盘上那一份。密钥也从来不会对其他用户可读。启动时检查这些权限和文件类型，下面任何一种情况都让服务拒绝启动，错误信息里写出路径和实际权限：
 
 - 数据目录或数据库文件对同组或其他用户可写。数据目录是 `0755` 这样只读的没有问题，systemd 的 `StateDirectory` 默认就是这样。数据目录可以是符号链接，此时检查实际目标目录的权限。
+- `neo.sqlite3` 不是普通文件，或是符号链接、重解析点（包括悬空符号链接）。`DataDir::prepare` 先用 `symlink_metadata` 拒绝非普通文件，再用 `O_NOFOLLOW | O_NONBLOCK`（Windows 上用 `FILE_FLAG_OPEN_REPARSE_POINT`）以 `0600` 打开并复查句柄元数据，防止植入的符号链接在数据目录外创建或改写文件，也防止 FIFO 阻塞启动。
 - `secrets/` 目录或 `jwt.key` 对同组或其他用户有任何权限。
-- `jwt.key` 不是普通文件，比如是一个符号链接，不管它指向哪里。
+- `jwt.key` 不是普通文件，比如是一个符号链接，不管它指向哪里，或长度不足 32 字节。
+
+启动清空 `cache/tmp/`（`DataDir::clear_tmp`）同样拒绝跟随符号链接。在 Unix 上从数据目录句柄出发，逐级用 `openat` 加 `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` 打开 `cache` 和 `tmp`，再用 `statat(..., AT_SYMLINK_NOFOLLOW)`、`openat(..., O_NOFOLLOW)` 和 `unlinkat` 递归清理：若 `cache` 或 `cache/tmp` 本身是符号链接则直接失败，若 `cache/tmp` 内存在符号链接则只删除链接本身而不进入其目标目录。在 Windows 上通过 `symlink_metadata` 确认 `cache` 与 `cache/tmp` 不是符号链接或重解析点，并直接移除其中的符号链接而不递归清理目标。
 
 签名密钥是持久身份的一部分。替换密钥会使此前签发的 token 失效，因此备份必须同时保留数据库和密钥。
 
 ### 媒体库密码的发布与回收
 
-界面管理的远端媒体库把密码版本号与地址一起保存在 `root_settings.settings` 中，文件名为 `secrets/roots/<id>.<version>.password`。版本号是随机生成的 128 位十六进制串，不是密码摘要。每次新密码先以 `0600` 和独占创建写入新文件，同步文件内容，在 Unix 上还同步目录项，然后提交包含地址和版本号的数据库事务。文件一经发布就不再覆盖，所以事务提交前读到旧地址和旧密码，提交后读到新地址和新密码。已建立的存储客户端继续持有原来那一对凭据。
+界面管理的远端媒体库把密码版本号与地址一起保存在 `root_settings.settings` 中，文件名为 `secrets/roots/<id>.<version>.password`。版本号是 128 位随机数编码成的 32 字符十六进制串，不是密码摘要。每次新密码先以 `0600` 和独占创建写入新文件，同步文件内容，在 Unix 上还同步 `secrets/roots/` 和 `secrets/` 目录项，然后提交包含地址和版本号的数据库事务。文件一经发布就不再覆盖，所以事务提交前读到旧地址和旧密码，提交后读到新地址和新密码。已建立的存储客户端继续持有原来那一对凭据。
 
 旧数据目录仍可读取：设置没有 `password_version` 时，读取原来的 `<id>.password`。省略密码的同服务器修改保留当前引用，明确提交新密码才切换到版本化文件。请求和响应字段不变，版本号不出现在 API 响应中。沿用密码时以数据库中同一行的地址和引用为准，不使用可能落后于提交结果的内存设置。扫描互斥和来源缓存失效则同时比较已提交位置与当前客户端的位置，任一不同都按位置变化处理，避免提交确认丢失后的重试沿用旧客户端写回的目录摘要。
 
 修改、删除和启动回收都持有 `secrets/.lock`，备份也持有同一把锁。回收保护所有已提交行的引用，包括被配置文件遮蔽的媒体库，也保护配置媒体库的 `password_file`，即使启动时还没有构建这些客户端。路径经规范化后比较，符号链接和 `..` 指向的文件也受保护。只回收无人引用的 `<id>.<version>.password`。旧格式的 `<id>.password` 只有在同一 ID 的已提交行引用版本化密码时才可删除，证明它已被本服务替代。没有这项证据的旧文件保留，包括媒体库已经删除或改为本地的情况。
 
-PostgreSQL 的媒体库增删改事务和回收事务共用一把事务级 advisory lock。回收事务使用 `READ COMMITTED`，取得锁后再在同一事务中读取引用，等旧后端的在途提交结束并看到它的结果，本地文件锁不能替代这一步。SQLite 使用单写连接和 WAL 的 `NORMAL` 同步模式，回收读取后结束事务，再完成一次完整检查点，避免断电后数据库恢复旧引用而文件已经删除。检查点繁忙、数据库读取失败、路径无法规范化或设置无法解析时保留文件并记录警告，后续修改或启动重试。数据库提交报错也不回滚密码文件，因为提交可能已经成功，只是确认丢失。崩溃留下的无引用版本由同一回收流程处理。
+PostgreSQL 的写连接默认使用 `SERIALIZABLE` 隔离级别。媒体库增删改事务（`insert_stored`、`update_stored`、`remove_stored`）和密码回收事务（`list_stored_for_cleanup`）都在事务第一条语句调用 `lock_stored_roots`，先将事务切换到 `READ COMMITTED`，再获取同一把事务级 advisory lock（`pg_advisory_xact_lock`）。如果不在取锁前切换到 `READ COMMITTED`，`SERIALIZABLE` 会在锁查询本身冻结快照，导致等待者看不到前一个持锁者刚提交的变更，本地文件锁不能替代这一步。SQLite 使用单写连接和 WAL 的 `NORMAL` 同步模式，回收读取后结束事务，再完成一次完整检查点，避免断电后数据库恢复旧引用而文件已经删除。检查点繁忙、数据库读取失败、路径无法规范化或设置无法解析时保留文件并记录警告，后续修改或启动重试。数据库提交报错也不回滚密码文件，因为提交可能已经成功，只是确认丢失。崩溃留下的无引用版本由同一回收流程处理。
 
-停服先关闭媒体库修改的准入，再等待已接收的修改，包括等待进程内修改锁或 `secrets/.lock` 的任务。进入持久化阶段的修改由独立任务完成，请求断开不会取消它。关闭期限耗尽时，后台清理仍持有数据库和 `serve.lock`，直到这些修改、调度任务及数据库关闭全部结束，才允许下一实例启动。期限不延长，旧实例也不能在释放实例锁后再开始写入密码。
+停服先关闭媒体库修改的准入和封面/元数据写入的准入（`CoverDirs::close_writers`），再等待已接收的修改，包括等待进程内修改锁或 `secrets/.lock` 的任务，以及通过 `WriterGate` 跟踪的在途封面写入。进入持久化阶段的修改由独立任务完成，请求断开不会取消它。关闭期限耗尽时，后台清理仍持有数据库和 `serve.lock`，直到调度任务、这些修改、封面写入及数据库关闭全部结束，才允许下一实例启动。期限不延长，旧实例也不能在释放实例锁后再开始写入密码。
 
 ## 日志
 
-日志写到 stderr，由 systemd 或 Docker 收集和轮转，服务自己不写日志文件。桌面版另外写日志文件，见[桌面版](desktop.md)的“日志”。stderr 接在 journald 上时（systemd 设置的 `JOURNAL_STREAM` 和 stderr 的设备号、inode 一致），每行前面带上 syslog 级别（一条消息跨多行时，比如带原文片段的 TOML 错误，每一行都带），systemd 把它记成这一行的级别并去掉前缀，所以 `journalctl -p warning` 能只列出警告和错误。在终端、Docker 里和重定向到文件时没有这个前缀。
+日志写到 stderr，由 systemd 或 Docker 收集和轮转，服务自己不写日志文件。设置了 `RUST_LOG` 环境变量时，其过滤规则覆盖 `log.level`。桌面版另外写日志文件，见[桌面版](desktop.md)的“日志”。stderr 接在 journald 上时（systemd 设置的 `JOURNAL_STREAM` 和 stderr 的设备号、inode 一致），每行前面带上 syslog 级别（一条消息跨多行时，比如带原文片段的 TOML 错误，每一行都带），systemd 把它记成这一行的级别并去掉前缀，所以 `journalctl -p warning` 能只列出警告和错误。在终端、Docker 里和重定向到文件时没有这个前缀。
 
 每个请求结束时记一行访问日志，带方法、去掉 `token` 参数的地址、状态码和耗时，处理这个请求时记下的其他行也带着方法和地址。5xx 的访问日志是 WARN，原因由出错的地方另记一行，级别按原因定：媒体库连不上是 WARN，数据库出错是 ERROR。所以合同规定的 503（比如 `storage_unavailable`）只留下两行 WARN，不会出现 ERROR。
 
