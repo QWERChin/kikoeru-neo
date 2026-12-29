@@ -88,9 +88,10 @@ fn decode_component(raw: &[u8]) -> String {
     match std::str::from_utf8(raw) {
         Ok(s) => s.to_owned(),
         Err(_) => {
-            let mut detector = chardetng::EncodingDetector::new();
+            let mut detector =
+                chardetng::EncodingDetector::new(chardetng::Iso2022JpDetection::Deny);
             detector.feed(raw, true);
-            let encoding = detector.guess(None, false);
+            let encoding = detector.guess(None, chardetng::Utf8Detection::Deny);
             encoding.decode_without_bom_handling(raw).0.into_owned()
         }
     }

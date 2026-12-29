@@ -1669,8 +1669,9 @@ mod tests {
         assert!(!Stay::Bundled.allows(&url("http://127.0.0.1:4321/")));
     }
 
-    /// Commit 85ea8445: Desktop and root workspaces must pin the exact same sqlx
-    /// git+rev, and desktop's Cargo.lock must keep libsqlite3-sys >= 0.39.1
+    /// Commit 85ea8445: Desktop and root workspaces must declare the exact same
+    /// sqlx source/version so SQLite has a single driver in the graph, and
+    /// desktop's Cargo.lock must keep libsqlite3-sys >= 0.39.1
     /// (RUSTSEC-2026-0459). Kept in desktop/src-tauri so server-only Nix builds
     /// (`rustSrc`) stay isolated from desktop/.
     #[test]
@@ -1681,7 +1682,10 @@ mod tests {
             rest.split_once('"').map(|(val, _)| val)
         }
 
-        fn sqlx_git_rev(manifest: &str, section: &str) -> (String, String) {
+        fn sqlx_source(
+            manifest: &str,
+            section: &str,
+        ) -> (Option<String>, Option<String>, Option<String>) {
             let mut in_section = false;
             for line in manifest.lines().map(str::trim) {
                 if line.starts_with('[') {
@@ -1689,11 +1693,14 @@ mod tests {
                     continue;
                 }
                 if in_section && line.starts_with("sqlx") && line.contains('=') {
-                    let git = extract_quoted_field(line, "git")
-                        .expect("sqlx dependency must specify git");
-                    let rev = extract_quoted_field(line, "rev")
-                        .expect("sqlx dependency must specify rev");
-                    return (git.to_owned(), rev.to_owned());
+                    let version = extract_quoted_field(line, "version").map(str::to_owned);
+                    let git = extract_quoted_field(line, "git").map(str::to_owned);
+                    let rev = extract_quoted_field(line, "rev").map(str::to_owned);
+                    assert!(
+                        version.is_some() || (git.is_some() && rev.is_some()),
+                        "sqlx dependency in {section} must specify version or git+rev"
+                    );
+                    return (version, git, rev);
                 }
             }
             panic!("missing sqlx dependency in {section}");
@@ -1713,8 +1720,8 @@ mod tests {
         let root_manifest = std::fs::read_to_string(repo_root.join("Cargo.toml")).unwrap();
         let desktop_manifest = std::fs::read_to_string(desktop_dir.join("Cargo.toml")).unwrap();
         assert_eq!(
-            sqlx_git_rev(&root_manifest, "[workspace.dependencies]"),
-            sqlx_git_rev(&desktop_manifest, "[dev-dependencies]")
+            sqlx_source(&root_manifest, "[workspace.dependencies]"),
+            sqlx_source(&desktop_manifest, "[dev-dependencies]")
         );
 
         let lock = std::fs::read_to_string(desktop_dir.join("Cargo.lock")).unwrap();
