@@ -23,9 +23,13 @@ extension Driver {
         check("主屏幕上出现 kikoeru 图标", true)
         screenshot("home-screen-icon")
         icon.tap()
-        pause(4)
+        var launched: XCUIApplication?
+        _ = wait(15, every: 1) {
+            launched = self.findWebApp()
+            return launched != nil
+        }
         screenshot("web-app-launched")
-        guard let app = findWebApp() else {
+        guard let app = launched else {
             dump(springboard, "web-app-launched")
             throw CheckError("the web app is not one of \(webAppCandidates)")
         }
@@ -33,14 +37,16 @@ extension Driver {
         note("主屏幕应用的进程", "\(app)")
         check("从图标打开的是独立窗口，不是 Safari", safari.state != .runningForeground)
         let user = web.textFields.firstMatch
-        if user.waitForExistence(timeout: 15) {
+        if user.waitForExistence(timeout: 25) {
             dismissPrompts()
             try enter(settings.user, into: user)
             try enter(settings.password + "\n", into: web.secureTextFields.firstMatch)
             pause(2)
             dismissPrompts()
         }
-        check("主屏幕应用登录后看到作品", containing(web.links, "RJ01000001").waitForExistence(timeout: 20))
+        let library = containing(web.links, "RJ01000001")
+        check("主屏幕应用登录后看到作品", waitDismissingPrompts(35, until: { library.exists }))
+        dismissPrompts()
         screenshot("web-app-library")
         try play("01 long tone")
         pause(3)
@@ -74,7 +80,31 @@ extension Driver {
         return nil
     }
 
+    /// Expands Safari's bottom toolbar when earlier scrolling left it
+    /// minimized to the compact address pill (which hides Share and More).
+    private func revealSafariToolbar() {
+        let controls = ["ShareButton", "Share", "MoreMenuButton", "More"]
+        if any(in: safari, controls, timeout: 1) != nil { return }
+        // In iOS 26.5 the minimized address pill exposes TabBarItemTitle as
+        // an Other element (expanded it is a TextField); tapping it restores
+        // the full toolbar without focusing the address field.
+        let pill = safari.otherElements["TabBarItemTitle"].firstMatch
+        if pill.exists && pill.isHittable {
+            pill.tap()
+            pause(1)
+            if any(in: safari, controls, timeout: 2) != nil { return }
+        }
+        let closePlayer = web.buttons["关闭播放页"].firstMatch
+        if closePlayer.exists && closePlayer.isHittable {
+            closePlayer.tap()
+            pause(1)
+        }
+        web.swipeDown()
+        pause(1)
+    }
+
     private func addToHomeScreen() throws {
+        revealSafariToolbar()
         var path: [String] = []
         if let share = tapAny(in: safari, ["ShareButton", "Share"], timeout: 2) {
             path.append(share)
@@ -103,16 +133,19 @@ extension Driver {
             throw CheckError("no Add to Home Screen after \(path)")
         }
         add.tap()
-        pause(2)
+        let standalone = safari.switches["Open as Web App"]
+        let confirm = safari.buttons["Add"].firstMatch
+        // The Add to Home Screen sheet populates asynchronously while Safari
+        // fetches manifest and icon metadata, keeping Add disabled until ready.
+        _ = wait(10) { standalone.exists || (confirm.exists && confirm.isEnabled) }
         screenshot("add-to-home-screen")
         dump(safari, "add-to-home-screen")
-        let standalone = safari.switches["Open as Web App"]
         if standalone.exists {
             note("“Open as Web App”开关", "value=\(String(describing: standalone.value))")
             if standalone.value as? String == "0" { standalone.tap() }
         }
-        guard tapAny(in: safari, ["Add"], timeout: 5) != nil else {
-            throw CheckError("no Add button on the Add to Home Screen sheet")
+        guard tapAny(in: safari, ["Add"], timeout: 10) != nil else {
+            throw CheckError("no enabled Add button on the Add to Home Screen sheet")
         }
         check("添加到主屏幕", true, path.joined(separator: " > "))
         pause(3)

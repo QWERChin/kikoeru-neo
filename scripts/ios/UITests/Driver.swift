@@ -24,8 +24,9 @@ final class Driver {
         report = Report(outDir: settings.outDir)
         api = API(base: settings.baseURL)
         control = API(base: settings.controlURL)
-        guard api.login(user: settings.user, password: settings.password) else {
-            throw CheckError("the test could not log in to the API as \(settings.user)")
+        let login = api.login(user: settings.user, password: settings.password)
+        guard login.ok else {
+            throw CheckError("the test could not log in to the API as \(settings.user) (\(login.detail))")
         }
         trackIDs = api.tracks(work: settings.workID)
         record("setup", "API 登录并读到曲目", trackIDs.count == 6 ? "pass" : "fail", "\(trackIDs.count) tracks")
@@ -114,6 +115,26 @@ final class Driver {
         return condition()
     }
 
+    /// Waits for `condition`, periodically dismissing any system prompts (such
+    /// as the modal "Save Password?" alert in standalone web apps) that appear
+    /// mid-wait and hide the WebView from the accessibility tree.
+    func waitDismissingPrompts(
+        _ timeout: TimeInterval,
+        every interval: TimeInterval = 1,
+        until condition: () -> Bool
+    ) -> Bool {
+        var tick = 0
+        return wait(timeout, every: interval) {
+            if condition() { return true }
+            tick += 1
+            if tick % 3 == 0 {
+                self.dismissPrompts()
+                return condition()
+            }
+            return false
+        }
+    }
+
     // MARK: Finding things
 
     func prefixed(_ query: XCUIElementQuery, _ prefix: String) -> XCUIElement {
@@ -124,16 +145,26 @@ final class Driver {
         query.matching(NSPredicate(format: "label CONTAINS %@", text)).firstMatch
     }
 
-    /// The first element of any common kind whose label or identifier is one
-    /// of `names`, waiting up to `timeout` for one to appear.
+    /// The first enabled, hittable element of any common kind whose label or
+    /// identifier is one of `names`, waiting up to `timeout` for one to appear.
     func any(in app: XCUIApplication, _ names: [String], timeout: TimeInterval = 3) -> XCUIElement? {
-        let predicate = NSPredicate(format: "label IN %@ OR identifier IN %@", argumentArray: [names, names])
+        // iOS 26.5 labels Safari's address-bar StopButton as "Close"; never
+        // match it unless the caller explicitly asks for StopButton.
+        let predicate: NSPredicate
+        if names.contains("StopButton") {
+            predicate = NSPredicate(format: "label IN %@ OR identifier IN %@", argumentArray: [names, names])
+        } else {
+            predicate = NSPredicate(
+                format: "(label IN %@ OR identifier IN %@) AND identifier != %@",
+                argumentArray: [names, names, "StopButton"]
+            )
+        }
         let queries = [app.buttons, app.cells, app.menuItems, app.switches, app.staticTexts, app.links]
         var found: XCUIElement?
         _ = wait(timeout) {
             for query in queries {
                 let match = query.matching(predicate).firstMatch
-                if match.exists && match.isHittable {
+                if match.exists && match.isEnabled && match.isHittable {
                     found = match
                     return true
                 }
@@ -168,11 +199,21 @@ final class Driver {
     /// Sheets and tips Safari or the system may put over the page. A fresh
     /// Safari points at its menu with a tip whose close button swallows the
     /// next tap. The page's own close buttons are labelled 关闭, not Close.
+    /// Safari's address-bar StopButton is also labelled Close on iOS 26.5, so
+    /// exclude it instead of aborting an in-flight page load.
     func dismissPrompts() {
+        let groups = [
+            ["Not Now", "Never for This Website", "Don’t Allow", "Don't Allow"],
+            ["Close"],
+        ]
         for app in [browser, springboard] {
-            for name in ["Not Now", "Never for This Website", "Don’t Allow", "Don't Allow", "Close"] {
-                let button = app.buttons[name].firstMatch
-                if button.exists && button.isHittable { button.tap() }
+            for names in groups {
+                let predicate = NSPredicate(
+                    format: "(label IN %@ OR identifier IN %@) AND identifier != %@",
+                    argumentArray: [names, names, "StopButton"]
+                )
+                let button = app.buttons.matching(predicate).firstMatch
+                if button.exists && button.isEnabled && button.isHittable { button.tap() }
             }
         }
     }
@@ -182,9 +223,28 @@ final class Driver {
     func enter(_ text: String, into field: XCUIElement) throws {
         for _ in 0..<3 {
             field.tap()
-            if browser.keyboards.firstMatch.waitForExistence(timeout: 4) {
-                field.typeText(text)
-                return
+            let ready = wait(4) {
+                self.browser.keyboards.firstMatch.exists
+                    || self.browser.buttons["Continue"].exists
+                    || self.springboard.buttons["Continue"].exists
+            }
+            if ready {
+                // Let the 0.38 s keyboard slide-up animation settle before
+                // checking whether iOS 26.5 placed the slide-to-type onboarding
+                // over the first keyboard despite the Preferences defaults.
+                pause(0.5)
+                for app in [browser, springboard] {
+                    let tour = app.buttons["Continue"].firstMatch
+                    if tour.exists && tour.isEnabled && tour.isHittable {
+                        tour.tap()
+                        pause(0.5)
+                        break
+                    }
+                }
+                if browser.keyboards.firstMatch.waitForExistence(timeout: 4) {
+                    field.typeText(text)
+                    return
+                }
             }
             dismissPrompts()
         }
@@ -287,6 +347,29 @@ final class Driver {
         }
     }
 
+    /// Scrolls a web element into the unobstructed middle band of the screen
+    /// so fixed bottom chrome (the tab bar, mini player and floating video
+    /// window) neither covers it nor intercepts the tap.
+    func scrollAndTap(_ element: XCUIElement) {
+        let top = browser.frame.height * 0.12
+        let bottom = browser.frame.height * 0.56
+        for _ in 0..<5 {
+            guard element.exists else { break }
+            let frame = element.frame
+            let midY = frame.midY
+            if !frame.isEmpty && midY >= top && midY <= bottom && element.isHittable { break }
+            let scrollDown = frame.isEmpty || midY > bottom
+            // Drag near the left edge (clear of the right-docked floating
+            // video overlay and clear of Safari's left-edge back gesture).
+            let start = browser.coordinate(withNormalizedOffset: CGVector(dx: 0.12, dy: scrollDown ? 0.56 : 0.24))
+            let end = browser.coordinate(withNormalizedOffset: CGVector(dx: 0.12, dy: scrollDown ? 0.24 : 0.56))
+            start.press(forDuration: 0.05, thenDragTo: end)
+            pause(0.5)
+            if !frame.isEmpty && abs(element.frame.midY - midY) < 5 { break }
+        }
+        element.tap()
+    }
+
     /// The work page, reached inside the app so no new Safari tab opens.
     func openWorkPage() throws {
         let firstTrack = trackButton("01 long tone")
@@ -301,14 +384,14 @@ final class Driver {
             close.tap()
             if firstTrack.waitForExistence(timeout: 5) { return }
         }
-        let library = web.links["资料库"]
-        if library.waitForExistence(timeout: 5) {
-            library.tap()
-            let card = containing(web.links, "RJ01000001")
-            if card.waitForExistence(timeout: 10) {
-                card.tap()
-                if firstTrack.waitForExistence(timeout: 10) { return }
-            }
+        let card = containing(web.links, "RJ01000001")
+        if !card.exists {
+            let library = web.links["资料库"]
+            if library.waitForExistence(timeout: 5) { library.tap() }
+        }
+        if waitDismissingPrompts(25, until: { card.exists }) {
+            card.tap()
+            if firstTrack.waitForExistence(timeout: 15) { return }
         }
         throw CheckError("could not reach the work page")
     }
@@ -318,11 +401,12 @@ final class Driver {
         let button = trackButton(track)
         if !button.exists {
             let folder = prefixed(web.buttons, "video")
-            if folder.exists { folder.tap() }
+            if folder.exists { scrollAndTap(folder) }
         }
         guard button.waitForExistence(timeout: 5) else { throw CheckError("no track \(track) on the work page") }
-        button.tap()
-        guard wait(timeout, until: { self.isPlaying }) else {
+        scrollAndTap(button)
+        let current = prefixed(web.links, "打开播放页：\(track)")
+        guard wait(timeout, until: { self.isPlaying && current.exists }) else {
             screenshot("not-playing")
             throw CheckError("\(track) did not start playing within \(Int(timeout)) s")
         }

@@ -106,7 +106,7 @@ final class API {
 
     init(base: URL) { self.base = base }
 
-    func call(_ method: String, _ path: String, body: [String: Any]? = nil, timeout: TimeInterval = 10) -> Response {
+    func call(_ method: String, _ path: String, body: [String: Any]? = nil, timeout: TimeInterval = 20) -> Response {
         guard let url = URL(string: path, relativeTo: base) else {
             return Response(status: 0, json: nil, error: "bad path \(path)")
         }
@@ -119,20 +119,34 @@ final class API {
         }
         let box = Box(Response(status: 0, json: nil, error: "no answer within \(timeout) s"))
         let done = DispatchSemaphore(value: 0)
-        session.dataTask(with: request) { data, response, error in
+        let task = session.dataTask(with: request) { data, response, error in
             let status = (response as? HTTPURLResponse)?.statusCode ?? 0
             let json = data.flatMap { try? JSONSerialization.jsonObject(with: $0) }
             box.value = Response(status: status, json: json, error: error?.localizedDescription)
             done.signal()
-        }.resume()
-        _ = done.wait(timeout: .now() + timeout + 2)
+        }
+        task.resume()
+        if done.wait(timeout: .now() + timeout + 2) == .timedOut {
+            task.cancel()
+        }
         return box.value
     }
 
-    func login(user: String, password: String) -> Bool {
-        let response = call("POST", "/api/auth/login", body: ["name": user, "password": password])
-        token = (response.json as? [String: Any])?["token"] as? String
-        return token != nil
+    func login(user: String, password: String) -> (ok: Bool, detail: String) {
+        var last = Response(status: 0, json: nil, error: "not attempted")
+        for attempt in 1...3 {
+            // The first HTTPS request after simulator boot cold-starts trustd
+            // under heavy host CPU load, so allow extra time and retry
+            // transient transport timeouts.
+            last = call("POST", "/api/auth/login", body: ["name": user, "password": password], timeout: 30)
+            if let value = (last.json as? [String: Any])?["token"] as? String {
+                token = value
+                return (true, "status \(last.status)")
+            }
+            if last.status != 0 || attempt == 3 { break }
+            Thread.sleep(forTimeInterval: 2)
+        }
+        return (false, "status \(last.status), error \(last.error ?? "missing token")")
     }
 
     /// Track IDs by path within the work.
