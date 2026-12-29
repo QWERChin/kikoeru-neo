@@ -31,14 +31,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/nix
       - name: Build the frontend
         run: |
           nix build .#web --out-link web-result
           # See desktop.yml: the upload does not follow the store symlink.
           cp -rL --no-preserve=mode web-result web-dist
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: web-build
           path: web-dist
@@ -59,7 +59,7 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # Swift mistakes show up here, before the minutes go into Rust.
       - name: Build the UI tests
@@ -67,8 +67,8 @@ jobs:
         run: |
           zip=$RUNNER_TEMP/xcodegen.zip
           curl --fail --location --silent --show-error --retry 3 --output "$zip" \
-            https://github.com/yonaskolb/XcodeGen/releases/download/2.46.0/xcodegen.zip
-          echo "4d9e34b62172d645eed6457cac13fc222569974098ef4ee9c3368bedf0196806  $zip" | shasum -a 256 -c
+            https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip
+          echo "85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b  $zip" | shasum -a 256 -c
           unzip -q "$zip" -d "$RUNNER_TEMP"
           "$RUNNER_TEMP/xcodegen/bin/xcodegen" generate --spec scripts/ios/project.yml --project scripts/ios
           xcodebuild build-for-testing -quiet -project scripts/ios/KikoeruIOSCheck.xcodeproj \
@@ -102,12 +102,12 @@ jobs:
           fi
           system_profiler SPAudioDataType
 
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: ${{ inputs.web_run == '' }}
         with:
           name: web-build
           path: web/build
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: ${{ inputs.web_run != '' }}
         with:
           name: web-build
@@ -117,9 +117,9 @@ jobs:
 
       # The same Rust as the flake. A debug build is enough for a test
       # server and compiles much faster than the fat-LTO release profile.
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
-          toolchain: "1.98.1"
+          toolchain: "1.100.1"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           # Preserve reusable build artifacts even if a simulator check fails.
@@ -209,7 +209,7 @@ jobs:
           else
             echo "the tests wrote no report.json"
           fi
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: ios-simulator-results

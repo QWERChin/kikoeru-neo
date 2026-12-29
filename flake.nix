@@ -69,7 +69,7 @@
       # GitHub-hosted macOS runner.
       crossWindows = pkgs:
         let
-          mingw = pkgs.pkgsCross.mingwW64;
+          mingw = pkgs.pkgsCross.mingw-msvcrt-x86_64;
           # A native toolchain whose rustc also has the Windows std, so build
           # scripts and proc macros (sqlx's bundles SQLite) still build for
           # Linux with the native C compiler.
@@ -168,7 +168,7 @@
       # `cargo check` of the shell for Windows, like crossWindows.
       desktopWindows = pkgs:
         let
-          mingw = pkgs.pkgsCross.mingwW64;
+          mingw = pkgs.pkgsCross.mingw-msvcrt-x86_64;
           craneLib = (crane.mkLib pkgs).overrideScope (_: _: { rustc = mingw.buildPackages.rustc; });
           args = desktopArgs pkgs // {
             pname = "desktop-check-windows";
@@ -222,7 +222,7 @@
             fileset = fs.unions [ ./web/package.json ./web/pnpm-lock.yaml ./web/pnpm-workspace.yaml ];
           };
           fetcherVersion = 4;
-          hash = "sha256-zQvpCjTP3/P65JoQaaiGTu96qqS+ZA5j28AwEPYtHrs=";
+          hash = "sha256-z1/QVo1g0q3Q/VMc2CGxm13W9T+5V+P8HFV+11iN/kg=";
         };
         nativeBuildInputs = [ pkgs.nodejs_22 pkgs.pnpm pkgs.pnpmConfigHook (neoTypegen pkgs) ];
         # vite.config.ts resolves the fonts' imports from here.

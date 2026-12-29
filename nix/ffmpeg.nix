@@ -26,8 +26,8 @@ let
     withVorbis = false;
     # Inputs are local files and pipes only (crates/neo-media/src/input.rs).
     withNetwork = false;
-    withGmp = false;
-    withGnutls = false;
+    withCurl = false;
+    withOpenssl = false;
     withRist = false;
     withSrt = false;
     withSsh = false;
@@ -39,6 +39,8 @@ let
     withCudaLLVM = false;
     withCuvid = false;
     withDrm = false;
+    withDvdnav = false;
+    withDvdread = false;
     withNvcodec = false;
     withNvdec = false;
     withNvenc = false;
@@ -54,6 +56,7 @@ let
     withHarfbuzz = false;
     withZvbi = false;
     # Filters the server does not run.
+    withRubberband = false;
     withSoxr = false;
     withVidStab = false;
     withZimg = false;

@@ -8,7 +8,7 @@
 set -euo pipefail
 
 target=${1:?usage: fetch-ffmpeg.sh <target triple>}
-version=9.0.2
+version=9.1
 root=$(cd "$(dirname "$0")/../.." && pwd)
 app=$root/desktop/src-tauri
 work=$(mktemp -d)
@@ -35,9 +35,9 @@ case $target in
     # Martin Riedl's static macOS builds keep each release under its own
     # timestamped path. The build script is at
     # https://git.martin-riedl.de/ffmpeg/build-script.
-    base=https://ffmpeg.martin-riedl.de/download/macos/arm64/1789931890_9.0.2
-    fetch "$base/ffmpeg.zip" c8ed4c4e6978a03c485edbfe4e0a5dc2380f8a30bba5150531b31b094492d924 "$work/ffmpeg.zip"
-    fetch "$base/ffprobe.zip" fcbe839537485eaee7a7a8bc5cbc0f90d53617e80943e8a5b2e31cb851197ea6 "$work/ffprobe.zip"
+    base=https://ffmpeg.martin-riedl.de/download/macos/arm64/1795207104_9.1
+    fetch "$base/ffmpeg.zip" 1f66e9a690a7f1c9e60b012379f8869c11818d1797f45b21dbb2f2564ba61ae1 "$work/ffmpeg.zip"
+    fetch "$base/ffprobe.zip" 6ef2df5f575042923a28537ab37adf936f28bf3e7b85de23a1447ed447ec1dbd "$work/ffprobe.zip"
     unzip -q "$work/ffmpeg.zip" -d "$work"
     unzip -q "$work/ffprobe.zip" -d "$work"
     exe=
@@ -48,7 +48,7 @@ case $target in
     # Gyan Doshi's essentials builds, from the GitHub mirror that keeps one
     # release per version.
     url=https://github.com/GyanD/codexffmpeg/releases/download/$version/ffmpeg-$version-essentials_build.zip
-    fetch "$url" 60f467265b1e312373dbcd92200c2618a74850f98d3d078e94296bb3fa2047ba "$work/ffmpeg.zip"
+    fetch "$url" b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd "$work/ffmpeg.zip"
     7z x -bd -y -o"$work/zip" "$work/ffmpeg.zip" >/dev/null
     mv "$work/zip/ffmpeg-$version-essentials_build/bin/ffmpeg.exe" "$work/zip/ffmpeg-$version-essentials_build/bin/ffprobe.exe" "$work"
     exe=.exe

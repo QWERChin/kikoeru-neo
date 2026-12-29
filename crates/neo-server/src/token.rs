@@ -86,10 +86,11 @@ pub fn now_secs() -> u64 {
 }
 
 impl Tokens {
+    /// Panics if `secret` is empty (`jsonwebtoken` 12 rejects empty HMAC keys).
     pub fn new(secret: &[u8]) -> Self {
         Self {
-            encoding: EncodingKey::from_secret(secret),
-            decoding: DecodingKey::from_secret(secret),
+            encoding: EncodingKey::from_secret(secret).expect("JWT secret must not be empty"),
+            decoding: DecodingKey::from_secret(secret).expect("JWT secret must not be empty"),
             api_validation: build_validation(Audience::Api),
             media_validation: build_validation(Audience::Media),
         }
@@ -185,7 +186,7 @@ mod tests {
         let hs512 = jsonwebtoken::encode(
             &Header::new(Algorithm::HS512),
             &claims,
-            &EncodingKey::from_secret(KEY),
+            &EncodingKey::from_secret(KEY).unwrap(),
         )
         .unwrap();
         assert_eq!(tokens.verify(&hs512, Audience::Api), None);

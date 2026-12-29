@@ -7,7 +7,9 @@
 // into the build output and hands JASSUB the hashed paths in both modes.
 import JASSUB from 'jassub';
 import modernWasmUrl from 'jassub/dist/wasm/jassub-worker-modern.wasm?url';
+import modernWasmWorkerUrl from 'jassub/dist/wasm/jassub-worker-modern.js?url';
 import wasmUrl from 'jassub/dist/wasm/jassub-worker.wasm?url';
+import wasmWorkerUrl from 'jassub/dist/wasm/jassub-worker.js?url';
 import workerUrl from 'jassub/dist/worker/worker.js?worker&url';
 import { localFontQuery } from '../secure-context';
 import {
@@ -34,6 +36,8 @@ export async function createJassub(
 		workerUrl: absolute(workerUrl),
 		wasmUrl: absolute(wasmUrl),
 		modernWasmUrl: absolute(modernWasmUrl),
+		wasmWorkerUrl: absolute(wasmWorkerUrl),
+		modernWasmWorkerUrl: absolute(modernWasmWorkerUrl),
 		// Without an entry JASSUB would add its own Liberation Sans, which the
 		// Latin fallback replaces.
 		availableFonts: {},

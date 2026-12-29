@@ -170,13 +170,13 @@ impl Server {
 
 ## 构建和发布
 
-Linux 版由 flake 构建：`nix build .#desktop`。它在自己的 Cargo workspace 里（`desktop/src-tauri`），所以服务端的构建和测试不会编译 Tauri 和 WebKitGTK。`x86_64-linux` 上的构建同时运行桌面 crate 的全部 Rust 单元与 `proptest` 属性测试（涵盖歌词窗口生命周期、模式切换清除、本机 token 来源隔离、逐跳重定向校验，以及 `desktop/src-tauri/Cargo.lock` 与根 workspace 共享同一 `sqlx` 提交和 `libsqlite3-sys >= 0.39.1` 的独立检查）和 `cargo clippy --all-targets -- -D warnings`。包里带上了 WebKitGTK 播放音视频要用的 GStreamer 插件和托盘需要的 libayatana-appindicator。包装脚本还把 nixpkgs 的 `ffmpeg-headless` 放进 PATH，本机模式的后端按名字找到它，用户不用另外装 ffmpeg。GStreamer 的 libav 插件本来就依赖 `ffmpeg-headless` 的库，所以只多出两个可执行文件，不到 1 MiB。这里不用服务端的精简版，因为那会再带进一份不同的库。`nix flake check` 还会通过 `desktop-windows` 对 Windows 目标跑一遍外壳的 `cargo check`。
+Linux 版由 flake 构建：`nix build .#desktop`。它在自己的 Cargo workspace 里（`desktop/src-tauri`），所以服务端的构建和测试不会编译 Tauri 和 WebKitGTK。`x86_64-linux` 上的构建同时运行桌面 crate 的全部 Rust 单元与 `proptest` 属性测试（涵盖歌词窗口生命周期、模式切换清除、本机 token 来源隔离、逐跳重定向校验，以及 `desktop/src-tauri/Cargo.lock` 与根 workspace 保持同一 `sqlx` 来源和版本、满足 `libsqlite3-sys >= 0.39.1` 的独立检查）和 `cargo clippy --all-targets -- -D warnings`。包里带上了 WebKitGTK 播放音视频要用的 GStreamer 插件和托盘需要的 libayatana-appindicator。包装脚本还把 nixpkgs 的 `ffmpeg-headless` 放进 PATH，本机模式的后端按名字找到它，用户不用另外装 ffmpeg。GStreamer 的 libav 插件本来就依赖 `ffmpeg-headless` 的库，所以只多出两个可执行文件，不到 1 MiB。这里不用服务端的精简版，因为那会再带进一份不同的库。`nix flake check` 还会通过 `desktop-windows` 对 Windows 目标跑一遍外壳的 `cargo check`。
 
 macOS 和 Windows 的安装包由 GitHub Actions 的 `Desktop` 工作流（`.github/workflows/desktop.yml`）构建，在推送 `v*` 标签时运行，也可以在 Actions 页面手动运行（支持 `e2e_only` 仅运行 WebView2 端到端测试）。它不在 pull request 上跑，因为安装包只在发布时需要，平常的改动由 CI 里的 `desktop` 和 `desktop-windows` 检查覆盖。
 
 - 前端先在 GitHub 托管的 Ubuntu runner 上用 `nix build .#web` 构建，所以安装包里的前端和字幕回退字体与服务器版完全相同。
 - macOS 只出 Apple Silicon（`aarch64-apple-darwin`）的 `.app` 和 `.dmg`，Windows 出 NSIS 安装包。Intel Mac 要再构建一次，还要另一份 ffmpeg，先不做。
-- ffmpeg 和 ffprobe 由 `scripts/desktop/fetch-ffmpeg.sh` 下载，当前固定到 9.0.2 版本并核对 sha256，文件变了构建就失败。macOS 用 Martin Riedl 的静态构建，Windows 用 Gyan Doshi 的 essentials 构建，两者都是 GPL v3。它们作为 Tauri 的 `externalBin` 装在主程序旁边，外壳在那里找到它们，见上面的“ffmpeg”。
+- ffmpeg 和 ffprobe 由 `scripts/desktop/fetch-ffmpeg.sh` 下载，当前固定到 9.1 版本并核对 sha256，文件变了构建就失败。macOS 用 Martin Riedl 的静态构建，Windows 用 Gyan Doshi 的 essentials 构建，两者都是 GPL v3。它们作为 Tauri 的 `externalBin` 装在主程序旁边，外壳在那里找到它们，见上面的“ffmpeg”。
 - 安装包里的 `licenses/` 有 `FFMPEG.txt`（来源、源码地址和 GPL v3 全文）和 kikoeru-neo 自己的许可证。macOS 上在 `.app/Contents/Resources/licenses`，Windows 上在安装目录下。
 - 这些只在发布时需要的设置放在 `desktop/src-tauri/tauri.bundle.conf.json`，构建时用 `--config` 合并进去。`nix build .#desktop` 和平时的 `cargo build` 不读它，所以不需要先下载 ffmpeg。
 - 每个平台构建完都跑一次冒烟测试：直接运行 `.app` 里的程序，Windows 上先静默安装再运行装好的程序，参数是 `--smoke <报告文件> [<媒体库>]`。它不开窗口，运行打包的 `ffmpeg -version` 和 `ffprobe -version`，用它们启动进程内后端，再请求 `/api/health` 和首页。给了媒体库时还会扫描它并准备每条轨道，见[测试与验证](testing.md)的“桌面版验证”。结果写进报告文件，退出码表示成败。macOS 还会额外以本机模式实际启动 `.app` 窗口，从外部验证进程内服务的 `/api/health` 和 `/api/version`。

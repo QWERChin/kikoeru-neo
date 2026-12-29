@@ -29,14 +29,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/nix
       - name: Build the frontend
         run: |
           nix build .#web --out-link web-result
           # The artifact upload does not follow the store symlink.
           cp -rL --no-preserve=mode web-result web-dist
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: web-build
           path: web-dist
@@ -67,21 +67,21 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: web-build
           path: web/build
       # Keep Rust aligned with the flake. Platform-specific dependencies
       # still need native builds on each target.
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
-          toolchain: "1.98.1"
+          toolchain: "1.100.1"
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: desktop/src-tauri -> target
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
       - name: Fetch the pinned ffmpeg
@@ -96,7 +96,7 @@ jobs:
       - name: Build the bundle
         working-directory: desktop/src-tauri
         run: >-
-          npx --yes @tauri-apps/cli@2.12.1 build --ci
+          npx --yes @tauri-apps/cli@2.13.1 build --ci
           --target ${{ matrix.target }}
           --bundles ${{ matrix.bundles }}
           --config tauri.bundle.conf.json
@@ -174,7 +174,7 @@ jobs:
           Get-Content $report
           exit $run.ExitCode
 
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: kikoeru-neo-${{ matrix.target }}
           path: |
@@ -202,21 +202,21 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: web-build
           path: web/build
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
-          toolchain: "1.98.1"
+          toolchain: "1.100.1"
           targets: x86_64-pc-windows-msvc
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: desktop/src-tauri -> target
           key: e2e
           cache-on-failure: true
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
       - name: Fetch the pinned ffmpeg
@@ -228,11 +228,11 @@ jobs:
       - name: Build the test app
         working-directory: desktop/src-tauri
         run: >-
-          npx --yes @tauri-apps/cli@2.12.1 build --ci --no-bundle
+          npx --yes @tauri-apps/cli@2.13.1 build --ci --no-bundle
           --target "$TARGET" --features e2e
           --config tauri.bundle.conf.json
       - name: Install tauri-driver
-        run: cargo install tauri-driver --version 2.1.0 --locked
+        run: cargo install tauri-driver --version 2.2.0 --locked
       # msedgedriver has to match the installed WebView2 runtime, which
       # changes with the runner image, so it is not pinned.
       - name: Fetch msedgedriver
@@ -298,7 +298,7 @@ jobs:
       - name: Collect the app's WebView2 variables
         if: always()
         run: cp "$TEMP/kikoeru-neo-e2e-env.txt" "$RUNNER_TEMP/" || true
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: webview2-e2e-logs

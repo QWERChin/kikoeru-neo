@@ -1,5 +1,5 @@
 # The index pins both native amd64 and arm64 builders.
-FROM nixos/nix:2.31.2@sha256:29fc5fe207f159ceb0143c25c19c774062fee02ce5eda118f3067547b3054894 AS builder
+FROM nixos/nix:2.36.1@sha256:c6d705b3a31501522d4492c4c136d785618a593ea0f30a6be1cbf3e5d8e0fc90 AS builder
 WORKDIR /src
 COPY . .
 RUN nix --extra-experimental-features 'nix-command flakes' build \

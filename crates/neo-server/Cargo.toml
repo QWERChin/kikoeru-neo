@@ -58,7 +58,7 @@ tempfile.workspace = true
 # A merge target hard-linked to the old database has to be refused, and
 # std exposes file identity only on Unix.
 same-file = "1"
-tikv-jemallocator = { version = "0.7", optional = true }
+tikv-jemallocator = { version = "0.8", optional = true }
 
 # Only the Unix code paths use rustix; Windows has its own.
 [target.'cfg(unix)'.dependencies]
