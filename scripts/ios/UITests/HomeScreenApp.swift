@@ -80,7 +80,31 @@ extension Driver {
         return nil
     }
 
+    /// Expands Safari's bottom toolbar when earlier scrolling left it
+    /// minimized to the compact address pill (which hides Share and More).
+    private func revealSafariToolbar() {
+        let controls = ["ShareButton", "Share", "MoreMenuButton", "More"]
+        if any(in: safari, controls, timeout: 1) != nil { return }
+        // In iOS 26.5 the minimized address pill exposes TabBarItemTitle as
+        // an Other element (expanded it is a TextField); tapping it restores
+        // the full toolbar without focusing the address field.
+        let pill = safari.otherElements["TabBarItemTitle"].firstMatch
+        if pill.exists && pill.isHittable {
+            pill.tap()
+            pause(1)
+            if any(in: safari, controls, timeout: 2) != nil { return }
+        }
+        let closePlayer = web.buttons["关闭播放页"].firstMatch
+        if closePlayer.exists && closePlayer.isHittable {
+            closePlayer.tap()
+            pause(1)
+        }
+        web.swipeDown()
+        pause(1)
+    }
+
     private func addToHomeScreen() throws {
+        revealSafariToolbar()
         var path: [String] = []
         if let share = tapAny(in: safari, ["ShareButton", "Share"], timeout: 2) {
             path.append(share)
