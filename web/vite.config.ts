@@ -60,9 +60,8 @@ export default defineConfig({
 		...(mock ? [mockMedia()] : [])
 	],
 	resolve: { alias: { '$fallback-fonts': fallbackFontsDir } },
-	// JASSUB starts its worker with type: 'module'. Vite builds workers with
-	// their own plugin list, and the worker holds the wasm reference.
-	worker: { format: 'es', plugins: () => [dropUnusedJassubFiles()] },
+	// JASSUB starts its worker with type: 'module'.
+	worker: { format: 'es' },
 	server: {
 		host: '127.0.0.1',
 		proxy: {
