@@ -23,9 +23,13 @@ extension Driver {
         check("主屏幕上出现 kikoeru 图标", true)
         screenshot("home-screen-icon")
         icon.tap()
-        pause(4)
+        var launched: XCUIApplication?
+        _ = wait(15, every: 1) {
+            launched = self.findWebApp()
+            return launched != nil
+        }
         screenshot("web-app-launched")
-        guard let app = findWebApp() else {
+        guard let app = launched else {
             dump(springboard, "web-app-launched")
             throw CheckError("the web app is not one of \(webAppCandidates)")
         }
@@ -33,7 +37,7 @@ extension Driver {
         note("主屏幕应用的进程", "\(app)")
         check("从图标打开的是独立窗口，不是 Safari", safari.state != .runningForeground)
         let user = web.textFields.firstMatch
-        if user.waitForExistence(timeout: 15) {
+        if user.waitForExistence(timeout: 25) {
             dismissPrompts()
             try enter(settings.user, into: user)
             try enter(settings.password + "\n", into: web.secureTextFields.firstMatch)

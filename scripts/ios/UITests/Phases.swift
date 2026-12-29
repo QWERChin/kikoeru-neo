@@ -6,15 +6,25 @@ import XCTest
 extension Driver {
     func login() throws {
         let user = web.textFields.firstMatch
+        let stop = safari.buttons["StopButton"].firstMatch
         // Safari's first launch can come up on its start page and drop the
-        // URL it was opened with, so the URL is opened again until the page shows.
+        // URL it was opened with, so reopen the URL only when Safari is not
+        // already loading it; reopening mid-load aborts the in-flight page and
+        // restarts cold-start JS fetches on slow simulator hosts.
+        var shouldOpen = true
         for attempt in 1...3 where !user.exists {
-            open("/library")
-            if user.waitForExistence(timeout: 15) { break }
+            if shouldOpen { open("/library") }
+            if wait(25, every: 1, until: { user.exists }) { break }
             screenshot("open-attempt-\(attempt)")
-            note("第 \(attempt) 次打开网址后没看到登录页", tapAny(in: safari, ["Continue", "Not Now", "OK", "Done", "Close", "Get Started"]) ?? "nothing to dismiss")
+            if stop.exists {
+                note("第 \(attempt) 次打开网址后仍在加载", "StopButton present")
+                shouldOpen = false
+            } else {
+                note("第 \(attempt) 次打开网址后没看到登录页", tapAny(in: safari, ["Continue", "Not Now", "OK", "Done", "Close", "Get Started"]) ?? "nothing to dismiss")
+                shouldOpen = true
+            }
         }
-        guard user.waitForExistence(timeout: 5) else {
+        guard user.waitForExistence(timeout: 15) else {
             screenshot("no-login-form")
             dump(safari, "no-login-form")
             throw CheckError("the login form did not appear")
@@ -31,7 +41,7 @@ extension Driver {
         dismissPrompts()
         screenshot("library")
         library.tap()
-        check("打开作品详情和曲目列表", trackButton("01 long tone").waitForExistence(timeout: 15))
+        check("打开作品详情和曲目列表", trackButton("01 long tone").waitForExistence(timeout: 20))
         screenshot("work")
     }
 

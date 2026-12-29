@@ -115,18 +115,23 @@ final class Driver {
         return condition()
     }
 
-    /// Waits for `condition`, dismissing any system prompts (such as the modal
-    /// "Save Password?" alert in standalone web apps) that appear mid-wait and
-    /// hide the WebView from the accessibility tree.
+    /// Waits for `condition`, periodically dismissing any system prompts (such
+    /// as the modal "Save Password?" alert in standalone web apps) that appear
+    /// mid-wait and hide the WebView from the accessibility tree.
     func waitDismissingPrompts(
         _ timeout: TimeInterval,
         every interval: TimeInterval = 1,
         until condition: () -> Bool
     ) -> Bool {
-        wait(timeout, every: interval) {
+        var tick = 0
+        return wait(timeout, every: interval) {
             if condition() { return true }
-            self.dismissPrompts()
-            return condition()
+            tick += 1
+            if tick % 3 == 0 {
+                self.dismissPrompts()
+                return condition()
+            }
+            return false
         }
     }
 
@@ -197,11 +202,15 @@ final class Driver {
     /// Safari's address-bar StopButton is also labelled Close on iOS 26.5, so
     /// exclude it instead of aborting an in-flight page load.
     func dismissPrompts() {
+        let groups = [
+            ["Not Now", "Never for This Website", "Don’t Allow", "Don't Allow"],
+            ["Close"],
+        ]
         for app in [browser, springboard] {
-            for name in ["Not Now", "Never for This Website", "Don’t Allow", "Don't Allow", "Close"] {
+            for names in groups {
                 let predicate = NSPredicate(
-                    format: "(label == %@ OR identifier == %@) AND identifier != %@",
-                    name, name, "StopButton"
+                    format: "(label IN %@ OR identifier IN %@) AND identifier != %@",
+                    argumentArray: [names, names, "StopButton"]
                 )
                 let button = app.buttons.matching(predicate).firstMatch
                 if button.exists && button.isEnabled && button.isHittable { button.tap() }
@@ -342,7 +351,7 @@ final class Driver {
     /// so fixed bottom chrome (the tab bar and mini player) neither covers it
     /// nor intercepts the tap.
     func scrollAndTap(_ element: XCUIElement) {
-        let top = browser.frame.height * 0.18
+        let top = browser.frame.height * 0.12
         let bottom = browser.frame.height * 0.62
         for _ in 0..<5 {
             guard element.exists else { break }
