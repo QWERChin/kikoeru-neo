@@ -115,6 +115,21 @@ final class Driver {
         return condition()
     }
 
+    /// Waits for `condition`, dismissing any system prompts (such as the modal
+    /// "Save Password?" alert in standalone web apps) that appear mid-wait and
+    /// hide the WebView from the accessibility tree.
+    func waitDismissingPrompts(
+        _ timeout: TimeInterval,
+        every interval: TimeInterval = 1,
+        until condition: () -> Bool
+    ) -> Bool {
+        wait(timeout, every: interval) {
+            if condition() { return true }
+            self.dismissPrompts()
+            return condition()
+        }
+    }
+
     // MARK: Finding things
 
     func prefixed(_ query: XCUIElementQuery, _ prefix: String) -> XCUIElement {
@@ -323,6 +338,27 @@ final class Driver {
         }
     }
 
+    /// Scrolls a web element into the unobstructed middle band of the screen
+    /// so fixed bottom chrome (the tab bar and mini player) neither covers it
+    /// nor intercepts the tap.
+    func scrollAndTap(_ element: XCUIElement) {
+        let top = browser.frame.height * 0.18
+        let bottom = browser.frame.height * 0.62
+        for _ in 0..<5 {
+            guard element.exists else { break }
+            let frame = element.frame
+            let midY = frame.midY
+            if !frame.isEmpty && midY >= top && midY <= bottom && element.isHittable { break }
+            let scrollDown = frame.isEmpty || midY > bottom
+            let start = browser.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: scrollDown ? 0.62 : 0.28))
+            let end = browser.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: scrollDown ? 0.28 : 0.62))
+            start.press(forDuration: 0.05, thenDragTo: end)
+            pause(0.5)
+            if !frame.isEmpty && abs(element.frame.midY - midY) < 5 { break }
+        }
+        element.tap()
+    }
+
     /// The work page, reached inside the app so no new Safari tab opens.
     func openWorkPage() throws {
         let firstTrack = trackButton("01 long tone")
@@ -337,14 +373,14 @@ final class Driver {
             close.tap()
             if firstTrack.waitForExistence(timeout: 5) { return }
         }
-        let library = web.links["资料库"]
-        if library.waitForExistence(timeout: 5) {
-            library.tap()
-            let card = containing(web.links, "RJ01000001")
-            if card.waitForExistence(timeout: 10) {
-                card.tap()
-                if firstTrack.waitForExistence(timeout: 10) { return }
-            }
+        let card = containing(web.links, "RJ01000001")
+        if !card.exists {
+            let library = web.links["资料库"]
+            if library.waitForExistence(timeout: 5) { library.tap() }
+        }
+        if waitDismissingPrompts(25, until: { card.exists }) {
+            card.tap()
+            if firstTrack.waitForExistence(timeout: 15) { return }
         }
         throw CheckError("could not reach the work page")
     }
@@ -354,10 +390,10 @@ final class Driver {
         let button = trackButton(track)
         if !button.exists {
             let folder = prefixed(web.buttons, "video")
-            if folder.exists { folder.tap() }
+            if folder.exists { scrollAndTap(folder) }
         }
         guard button.waitForExistence(timeout: 5) else { throw CheckError("no track \(track) on the work page") }
-        button.tap()
+        scrollAndTap(button)
         guard wait(timeout, until: { self.isPlaying }) else {
             screenshot("not-playing")
             throw CheckError("\(track) did not start playing within \(Int(timeout)) s")

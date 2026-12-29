@@ -27,7 +27,7 @@ extension Driver {
         pause(2)
         dismissPrompts()
         let library = containing(web.links, "RJ01000001")
-        check("登录后看到资料库里的作品", library.waitForExistence(timeout: 20))
+        check("登录后看到资料库里的作品", waitDismissingPrompts(35, until: { library.exists }))
         dismissPrompts()
         screenshot("library")
         library.tap()
@@ -188,7 +188,7 @@ extension Driver {
         web.buttons["暂停"].firstMatch.tap()
         pause(2)
         let second = trackID("02 middle tone.mp3")
-        guard let saved = waitForProgress(10, { $0.trackID == second && $0.positionMs > 3000 }) else {
+        guard let saved = waitForProgress(15, { $0.trackID == second && $0.positionMs > 3000 }) else {
             throw CheckError("the pause did not save a position on track 2: \(lastProgressText)")
         }
         check("暂停时服务器保存了位置", true, "\(saved)")
@@ -197,11 +197,11 @@ extension Driver {
         pause(3)
         screenshot("after-reload")
         try openWorkPage()
-        let resume = any(in: browser, ["继续播放", "已暂停", "播放"], timeout: 10)
+        let resume = any(in: browser, ["继续播放", "已暂停", "播放"], timeout: 15)
         guard let resume else { throw CheckError("no resume button after the reload") }
         let hint = containing(web.staticTexts, "上次听到")
         note("刷新后作品页的提示", hint.exists ? hint.label : "(no hint, button \(resume.label))")
-        resume.tap()
+        scrollAndTap(resume)
         guard wait(15, until: { self.isPlaying }) else { throw CheckError("did not play after the reload") }
         try openPlayerPage()
         let at = clock()

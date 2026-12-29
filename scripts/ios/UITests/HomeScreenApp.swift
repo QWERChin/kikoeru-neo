@@ -40,7 +40,9 @@ extension Driver {
             pause(2)
             dismissPrompts()
         }
-        check("主屏幕应用登录后看到作品", containing(web.links, "RJ01000001").waitForExistence(timeout: 20))
+        let library = containing(web.links, "RJ01000001")
+        check("主屏幕应用登录后看到作品", waitDismissingPrompts(35, until: { library.exists }))
+        dismissPrompts()
         screenshot("web-app-library")
         try play("01 long tone")
         pause(3)
