@@ -24,8 +24,9 @@ final class Driver {
         report = Report(outDir: settings.outDir)
         api = API(base: settings.baseURL)
         control = API(base: settings.controlURL)
-        guard api.login(user: settings.user, password: settings.password) else {
-            throw CheckError("the test could not log in to the API as \(settings.user)")
+        let login = api.login(user: settings.user, password: settings.password)
+        guard login.ok else {
+            throw CheckError("the test could not log in to the API as \(settings.user) (\(login.detail))")
         }
         trackIDs = api.tracks(work: settings.workID)
         record("setup", "API 登录并读到曲目", trackIDs.count == 6 ? "pass" : "fail", "\(trackIDs.count) tracks")
@@ -204,8 +205,10 @@ final class Driver {
                     || self.springboard.buttons["Continue"].exists
             }
             if ready {
-                // iOS 26.5 can still show the slide-to-type onboarding over the
-                // first keyboard despite the Preferences defaults.
+                // Let the 0.38 s keyboard slide-up animation settle before
+                // checking whether iOS 26.5 placed the slide-to-type onboarding
+                // over the first keyboard despite the Preferences defaults.
+                pause(0.5)
                 for app in [browser, springboard] {
                     let tour = app.buttons["Continue"].firstMatch
                     if tour.exists && tour.isEnabled && tour.isHittable {

@@ -47,7 +47,7 @@ cat > "$certs/leaf.ext" <<'EXT'
 basicConstraints = CA:FALSE
 keyUsage = critical, digitalSignature, keyEncipherment
 extendedKeyUsage = serverAuth
-subjectAltName = DNS:localhost, IP:127.0.0.1
+subjectAltName = DNS:localhost, IP:127.0.0.1, IP:::1
 authorityKeyIdentifier = keyid
 EXT
 openssl req -x509 -new -nodes -newkey rsa:2048 -sha256 -days 30 -config "$certs/ca.cnf" \

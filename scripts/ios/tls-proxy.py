@@ -109,6 +109,21 @@ class Front:
             writer.close()
 
 
+async def bind_loopback(
+    handler,
+    port: int,
+    ssl_context: ssl.SSLContext,
+) -> list[asyncio.AbstractServer]:
+    # macOS resolves localhost to ::1 before 127.0.0.1; bind both loopback
+    # addresses so simulator clients avoid IPv6 connection-refused retries.
+    servers = [await asyncio.start_server(handler, "127.0.0.1", port, ssl=ssl_context)]
+    try:
+        servers.append(await asyncio.start_server(handler, "::1", port, ssl=ssl_context))
+    except OSError:
+        pass
+    return servers
+
+
 async def main() -> None:
     parser = argparse.ArgumentParser(description="HTTPS front for the iOS Simulator checks.")
     parser.add_argument("--cert", required=True)
@@ -125,8 +140,8 @@ async def main() -> None:
 
     front = Front("127.0.0.1", args.upstream_port)
     servers = [
-        await asyncio.start_server(front.client, "127.0.0.1", args.listen_port, ssl=context),
-        await asyncio.start_server(front.control, "127.0.0.1", args.control_port, ssl=context),
+        *(await bind_loopback(front.client, args.listen_port, context)),
+        *(await bind_loopback(front.control, args.control_port, context)),
     ]
     log(f"https://localhost:{args.listen_port} -> 127.0.0.1:{args.upstream_port}, control on {args.control_port}")
     await asyncio.gather(*(server.serve_forever() for server in servers))
