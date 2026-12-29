@@ -33,20 +33,20 @@ nix develop
 
 | 工具 | 版本 | 用途 |
 |---|---|---|
-| Rust（rustc、cargo、rustfmt、clippy） | 1.98.1 | 后端。rust-analyzer 可选，供编辑器使用。 |
+| Rust（rustc、cargo、rustfmt、clippy） | 1.100.1 | 后端。rust-analyzer 可选，供编辑器使用。 |
 | C 工具链（gcc 或 clang）和 libc 头文件 | 当前版本即可 | Rust 依赖的构建脚本，包括随 SQLx 编译的 SQLite。 |
-| mold | 2.42.1 | 必需：`.cargo/config.toml` 在 Linux 上用 `-fuse-ld=mold` 链接。 |
-| Node.js | 22.23 | 前端。 |
+| mold | 3.0.0 | 必需：`.cargo/config.toml` 在 Linux 上用 `-fuse-ld=mold` 链接。 |
+| Node.js | 22.24 | 前端。 |
 | pnpm | 12.9.0 | 按 `web/pnpm-lock.yaml` 安装前端依赖。 |
-| ffmpeg 和 ffprobe | 9.0.1，完整版 | 运行服务端，以及测试时生成合成媒体。测试需要 `libx264`、`aac`、`libmp3lame`、`libvpx-vp9`、`libopus`、`mpeg4`、`flac` 编码器和 lavfi 输入源，发行版的完整 `ffmpeg` 包都带有这些。 |
-| sqlx-cli | 0.9.0，带 SQLite 和 PostgreSQL 支持 | 修改查询或迁移后运行 `scripts/sqlx-prepare.sh`。 |
-| PostgreSQL | 18.6 | PostgreSQL 测试和 `sqlx-prepare.sh` 用到的 `initdb`、`pg_ctl`。以普通用户运行。 |
-| Python 3，带 fonttools 和 brotli | 3.14.7，fonttools 4.63.0 | `nix/fallback-fonts.py`（字幕回退字体）、`scripts/bench.py`、`scripts/soak.py` 和 `scripts/tests/test_bug_properties.py`。 |
+| ffmpeg 和 ffprobe | 9.1，完整版 | 运行服务端，以及测试时生成合成媒体。测试需要 `libx264`、`aac`、`libmp3lame`、`libvpx-vp9`、`libopus`、`mpeg4`、`flac` 编码器和 lavfi 输入源，发行版的完整 `ffmpeg` 包都带有这些。 |
+| sqlx-cli | 0.9.1，带 SQLite 和 PostgreSQL 支持 | 修改查询或迁移后运行 `scripts/sqlx-prepare.sh`。 |
+| PostgreSQL | 18.7 | PostgreSQL 测试和 `sqlx-prepare.sh` 用到的 `initdb`、`pg_ctl`。以普通用户运行。 |
+| Python 3，带 fonttools 和 brotli | 3.14.11，fonttools 4.66.0 | `nix/fallback-fonts.py`（字幕回退字体）、`scripts/bench.py`、`scripts/soak.py` 和 `scripts/tests/test_bug_properties.py`。 |
 | Liberation Sans 与 Noto Sans CJK 字体 | 2.1.5、2.004 | 嵌入前端的字幕回退字体的来源。 |
-| Playwright 浏览器 | 与 `@playwright/test` 1.63.0 对应的 Chromium 和 Firefox | 浏览器测试。在 `web/` 运行 `pnpm exec playwright install --with-deps chromium firefox` 安装。中文界面还需要系统装有 CJK 字体，截图里才有文字。 |
+| Playwright 浏览器 | 与 `@playwright/test` 1.65.2 对应的 Chromium 和 Firefox | 浏览器测试。在 `web/` 运行 `pnpm exec playwright install --with-deps chromium firefox` 安装。中文界面还需要系统装有 CJK 字体，截图里才有文字。 |
 | mdBook | 0.5.4 | 构建设计书。 |
 
-Linux 桌面应用是 `desktop/src-tauri/` 下单独的 Cargo workspace，拥有独立的 `Cargo.lock`（其中的 `sqlx` 修订版本需与根目录 `Cargo.toml` 保持一致）。它另外需要 pkg-config、GTK 3、WebKitGTK 4.1、libsoup 3、librsvg、libayatana-appindicator，以及带 base、good、bad、libav 插件的 GStreamer，都要带开发头文件。NixOS 虚拟机检查需要 Nix 和 KVM，没有它们就不能运行。
+Linux 桌面应用是 `desktop/src-tauri/` 下单独的 Cargo workspace，拥有独立的 `Cargo.lock`（其中的 `sqlx` 版本需与根目录 `Cargo.toml` 保持一致）。它另外需要 pkg-config、GTK 3、WebKitGTK 4.1、libsoup 3、librsvg、libayatana-appindicator，以及带 base、good、bad、libav 插件的 GStreamer，都要带开发头文件。NixOS 虚拟机检查需要 Nix 和 KVM，没有它们就不能运行。
 
 ## 构建
 
@@ -144,7 +144,7 @@ nix build .#book --no-link
 | 领域 | 检查项（`x86_64-linux` / `aarch64-linux`） | 说明 |
 |---|---|---|
 | 文档、类型与前端 | `book`、`neo-typegen`、`web` | `neo-typegen` 的 TypeScript 合同检查阶段只在 `x86_64-linux` 上运行。 |
-| 服务端构建与 Rust 套件 | `neo-server`，仅限 `x86_64-linux`：`neo-server-static`、`rust-lint`、`rust-test`、`rust-test-pg` | `rust-lint` 检查格式、开启与关闭 `embed-web` 的 Clippy 以及两套 `.sqlx/` 缓存。`rust-test` 在嵌入前端的条件下运行根 workspace 测试。`rust-test-pg` 在 PostgreSQL 18.6 上运行选定的数据库、调度器、扫描、schema 一致性与复制测试。 |
+| 服务端构建与 Rust 套件 | `neo-server`，仅限 `x86_64-linux`：`neo-server-static`、`rust-lint`、`rust-test`、`rust-test-pg` | `rust-lint` 检查格式、开启与关闭 `embed-web` 的 Clippy 以及两套 `.sqlx/` 缓存。`rust-test` 在嵌入前端的条件下运行根 workspace 测试。`rust-test-pg` 在 PostgreSQL 18.7 上运行选定的数据库、调度器、扫描、schema 一致性与复制测试。 |
 | 浏览器端到端（Playwright） | 仅限 `x86_64-linux`：`e2e`、`e2e-mock` | `e2e` 针对生产 `neo-server` 二进制运行，`e2e-mock` 针对 `vite dev` 假数据运行界面流程测试。 |
 | 桌面端与 Windows 交叉检查 | 仅限 `x86_64-linux`：`desktop`、`desktop-windows`、`windows` | `desktop` 在 Linux 上构建、测试并检查 `desktop/src-tauri/`。Windows 交叉检查只证明可编译，不证明运行行为。 |
 | NixOS 虚拟机集成测试 | 仅限 `x86_64-linux`（需要 `/dev/kvm`）：`docker`、`nixos`、`systemd` | 分别验证 Docker 镜像与容器迁移、NixOS 模块以及 `packaging/systemd/kikoeru-neo.service`。 |
@@ -181,7 +181,7 @@ cargo test --locked -p neo-server --test proptest_bugs --test invariant_concurre
 cargo test --locked -p webdav-client --test invariant_webdav_fixes
 ```
 
-要在本地运行 PostgreSQL 18.6 测试套件，可以直接运行 `nix build .#checks.x86_64-linux.rust-test-pg --no-link`，也可以以普通用户启动一个临时 PostgreSQL 18.6 实例（通过 Unix socket 使用 `initdb` 和 `pg_ctl`），再执行相同的目标：
+要在本地运行 PostgreSQL 18.7 测试套件，可以直接运行 `nix build .#checks.x86_64-linux.rust-test-pg --no-link`，也可以以普通用户启动一个临时 PostgreSQL 18.7 实例（通过 Unix socket 使用 `initdb` 和 `pg_ctl`），再执行相同的目标：
 
 ```sh
 KIKOERU_TEST_BACKEND=postgres \

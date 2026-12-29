@@ -42,11 +42,11 @@ the task. Human contributors start with `CONTRIBUTING.md` or
   packaging, container images, checks and supporting tools.
 - `book/src/migration.md` documents the legacy data format and import
   rules. No separate source checkout is required to contribute.
-- Pinned Git dependencies: `openlist-client` is pinned by revision in
-  `Cargo.toml` from `https://github.com/chinrw/openlist-client` (propose
-  dependency changes there before updating the pin here). `sqlx` is pinned
-  to `https://github.com/transact-rs/sqlx` in both root `Cargo.toml` and
-  `desktop/src-tauri/Cargo.toml`; keep both workspaces on the same revision
+- Pinned and aligned dependencies: `openlist-client` is pinned by revision
+  in `Cargo.toml` from `https://github.com/chinrw/openlist-client` (propose
+  dependency changes there before updating the pin here). `sqlx` uses
+  crates.io `0.9.1` in both root `Cargo.toml` and
+  `desktop/src-tauri/Cargo.toml`; keep both workspaces on the same version
   so SQLite has a single driver in the graph.
 
 ## Keep changes coherent

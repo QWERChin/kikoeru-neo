@@ -33,20 +33,20 @@ These are the versions the flake pins and CI tests. Other recent versions usuall
 
 | Tool | Version | Used for |
 |---|---|---|
-| Rust (rustc, cargo, rustfmt, clippy) | 1.98.1 | The backend. rust-analyzer is optional, for editors. |
+| Rust (rustc, cargo, rustfmt, clippy) | 1.100.1 | The backend. rust-analyzer is optional, for editors. |
 | A C toolchain (gcc or clang) and libc headers | Any current | Build scripts of Rust dependencies, including the bundled SQLite. |
-| mold | 2.42.1 | Required: `.cargo/config.toml` links with `-fuse-ld=mold` on Linux. |
-| Node.js | 22.23 | The frontend. |
+| mold | 3.0.0 | Required: `.cargo/config.toml` links with `-fuse-ld=mold` on Linux. |
+| Node.js | 22.24 | The frontend. |
 | pnpm | 12.9.0 | Frontend dependencies from `web/pnpm-lock.yaml`. |
-| ffmpeg and ffprobe | 9.0.1, a full build | Running the server and generating synthetic media in tests. Tests need the encoders `libx264`, `aac`, `libmp3lame`, `libvpx-vp9`, `libopus`, `mpeg4`, `flac` and the lavfi sources, which a distribution's full `ffmpeg` package has. |
-| sqlx-cli | 0.9.0, with SQLite and PostgreSQL | `scripts/sqlx-prepare.sh` after query or migration changes. |
-| PostgreSQL | 18.6 | `initdb` and `pg_ctl` for the PostgreSQL tests and `sqlx-prepare.sh`. Run them as a normal user. |
-| Python 3 with fonttools and brotli | 3.14.7, fonttools 4.63.0 | `nix/fallback-fonts.py` (subtitle fallback fonts), `scripts/bench.py`, `scripts/soak.py`, and `scripts/tests/test_bug_properties.py`. |
+| ffmpeg and ffprobe | 9.1, a full build | Running the server and generating synthetic media in tests. Tests need the encoders `libx264`, `aac`, `libmp3lame`, `libvpx-vp9`, `libopus`, `mpeg4`, `flac` and the lavfi sources, which a distribution's full `ffmpeg` package has. |
+| sqlx-cli | 0.9.1, with SQLite and PostgreSQL | `scripts/sqlx-prepare.sh` after query or migration changes. |
+| PostgreSQL | 18.7 | `initdb` and `pg_ctl` for the PostgreSQL tests and `sqlx-prepare.sh`. Run them as a normal user. |
+| Python 3 with fonttools and brotli | 3.14.11, fonttools 4.66.0 | `nix/fallback-fonts.py` (subtitle fallback fonts), `scripts/bench.py`, `scripts/soak.py`, and `scripts/tests/test_bug_properties.py`. |
 | Liberation Sans and Noto Sans CJK fonts | 2.1.5, 2.004 | Sources of the subtitle fallback fonts embedded in the frontend. |
-| Playwright browsers | Chromium and Firefox for `@playwright/test` 1.63.0 | Browser tests. Install them with `pnpm exec playwright install --with-deps chromium firefox` in `web/`. The Chinese interface also needs a CJK font installed for screenshots to show text. |
+| Playwright browsers | Chromium and Firefox for `@playwright/test` 1.65.2 | Browser tests. Install them with `pnpm exec playwright install --with-deps chromium firefox` in `web/`. The Chinese interface also needs a CJK font installed for screenshots to show text. |
 | mdBook | 0.5.4 | Building the design book. |
 
-The Linux desktop application has its own Cargo workspace and `Cargo.lock` in `desktop/src-tauri/` (keep its pinned `sqlx` revision aligned with the root `Cargo.toml`) and also needs pkg-config, GTK 3, WebKitGTK 4.1, libsoup 3, librsvg, libayatana-appindicator and GStreamer with the base, good, bad and libav plugins, with their development headers. The NixOS VM checks need Nix and KVM and cannot run without them.
+The Linux desktop application has its own Cargo workspace and `Cargo.lock` in `desktop/src-tauri/` (keep its `sqlx` version aligned with the root `Cargo.toml`) and also needs pkg-config, GTK 3, WebKitGTK 4.1, libsoup 3, librsvg, libayatana-appindicator and GStreamer with the base, good, bad and libav plugins, with their development headers. The NixOS VM checks need Nix and KVM and cannot run without them.
 
 ## Build
 
@@ -144,7 +144,7 @@ nix build .#book --no-link
 | Area | Checks (`x86_64-linux` / `aarch64-linux`) | Notes |
 |---|---|---|
 | Docs, types & web | `book`, `neo-typegen`, `web` | `neo-typegen`'s TypeScript contract check phase runs only on `x86_64-linux`. |
-| Server builds & Rust suites | `neo-server`; `x86_64-linux` only: `neo-server-static`, `rust-lint`, `rust-test`, `rust-test-pg` | `rust-lint` checks formatting, Clippy with and without `embed-web`, and both `.sqlx/` caches. `rust-test` runs the root workspace with the embedded frontend. `rust-test-pg` runs selected DB, scheduler, scanner, schema-parity and copy tests on PostgreSQL 18.6. |
+| Server builds & Rust suites | `neo-server`; `x86_64-linux` only: `neo-server-static`, `rust-lint`, `rust-test`, `rust-test-pg` | `rust-lint` checks formatting, Clippy with and without `embed-web`, and both `.sqlx/` caches. `rust-test` runs the root workspace with the embedded frontend. `rust-test-pg` runs selected DB, scheduler, scanner, schema-parity and copy tests on PostgreSQL 18.7. |
 | Browser E2E (Playwright) | `x86_64-linux` only: `e2e`, `e2e-mock` | `e2e` tests the production `neo-server` binary; `e2e-mock` tests UI flows against `vite dev` mock data. |
 | Desktop & Windows cross-checks | `x86_64-linux` only: `desktop`, `desktop-windows`, `windows` | `desktop` builds, tests and lints `desktop/src-tauri/` on Linux. Windows cross-checks prove compilation, not runtime behavior. |
 | NixOS VM integration tests | `x86_64-linux` only (needs `/dev/kvm`): `docker`, `nixos`, `systemd` | Test the Docker image and container migration, the NixOS module, and `packaging/systemd/kikoeru-neo.service`. |
@@ -181,7 +181,7 @@ cargo test --locked -p neo-server --test proptest_bugs --test invariant_concurre
 cargo test --locked -p webdav-client --test invariant_webdav_fixes
 ```
 
-To run the PostgreSQL 18.6 test suite locally, use the flake check `nix build .#checks.x86_64-linux.rust-test-pg --no-link`, or start a throwaway local PostgreSQL 18.6 server as a normal user (`initdb` / `pg_ctl` over a Unix socket) and run the same targets:
+To run the PostgreSQL 18.7 test suite locally, use the flake check `nix build .#checks.x86_64-linux.rust-test-pg --no-link`, or start a throwaway local PostgreSQL 18.7 server as a normal user (`initdb` / `pg_ctl` over a Unix socket) and run the same targets:
 
 ```sh
 KIKOERU_TEST_BACKEND=postgres \

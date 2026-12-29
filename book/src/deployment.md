@@ -29,7 +29,7 @@ kikoeru-neo/
   book/                这本设计书
 ```
 
-OpenList 的 API 客户端和限流在单独的仓库 `chinrw/openlist-client` 里，根目录的 `Cargo.toml` 按 `rev`（当前为 `2cc58a4fdd6e8fb035d98c880bf68bfd9bf4a1e6`）固定它，改它要先改那个仓库，再移动这里的 `rev`。
+OpenList 的 API 客户端和限流在单独的仓库 `chinrw/openlist-client` 里，根目录的 `Cargo.toml` 按 `rev`（当前为 `23d35f767015e4e6520a5985dd3e7986e72973b6`）固定它，改它要先改那个仓库，再移动这里的 `rev`。
 
 ## 开发环境
 
@@ -166,11 +166,11 @@ NixOS 模块管理服务账号、只读配置、数据目录和 systemd 单元�
 
 管理员能够选择后端可读目录和内网地址，属于可信主体。应用没有按用户隔离媒体库的权限，也没有完整的入口请求超时和连接数限制。OpenList 直链仍允许局域网目标，网络边界和入口限流仍需部署层的权限与反向代理配置配合。
 
-Rust 依赖通告的不适用项和理由保存在 `.cargo/audit.toml`，前端的不适用项保存在 `scripts/pnpm-audit-exceptions.json` 中。`Advisories` 工作流（`.github/workflows/audit.yml`）分别对根 `Cargo.lock` 与 `desktop/src-tauri/Cargo.lock` 运行 `cargo audit`，并运行 `python3 scripts/pnpm-audit.py` 审计前端全部依赖。当前 `.cargo/audit.toml` 仅忽略三条由 `jsonwebtoken` 的 `rust_crypto` 特性间接引入、但因 `neo-server` 仅使用 HS256 对称签名而从不加载对应密钥的通告：`RUSTSEC-2023-0071`（`rsa`）、`RUSTSEC-2026-0387`（`crypto-bigint`）和 `RUSTSEC-2026-0620`（`curve25519-dalek`）。前端当前所有依赖均无生效例外，`scripts/pnpm-audit-exceptions.json` 为空列表（`[]`）。前端审计不使用 pnpm 的全局忽略列表，每项例外必须记录通告 ID、漏洞包的确切版本、引入它的依赖及确切版本、已评估的依赖路径、理由和到期日。到期日按 UTC 日期检查，到期当天即失效。版本变化、新的引入路径、例外到期和新的通告都会让检查失败，不能只因通告 ID 相同而继续放行。前端运行时依赖也在 `devDependencies` 中，不能用 `pnpm audit --prod` 跳过它们。安全边界的变更需要对应的回归测试，不能从一次部署的信任假设推导一般保证。
+Rust 依赖通告的不适用项和理由保存在 `.cargo/audit.toml`，前端的不适用项保存在 `scripts/pnpm-audit-exceptions.json` 中。`Advisories` 工作流（`.github/workflows/audit.yml`）分别对根 `Cargo.lock` 与 `desktop/src-tauri/Cargo.lock` 运行 `cargo audit`，并运行 `python3 scripts/pnpm-audit.py` 审计前端全部依赖。升级到 `jsonwebtoken 12.0.0`（引入 `rsa 0.10.0`、`crypto-bigint 0.7.12` 与 `curve25519-dalek 5.1.1`）后，先前的三条间接通告均已解决，当前 `.cargo/audit.toml` 的忽略列表为空（`ignore = []`）。前端当前所有依赖均无生效例外，`scripts/pnpm-audit-exceptions.json` 为空列表（`[]`）。前端审计不使用 pnpm 的全局忽略列表，每项例外必须记录通告 ID、漏洞包的确切版本、引入它的依赖及确切版本、已评估的依赖路径、理由和到期日。到期日按 UTC 日期检查，到期当天即失效。版本变化、新的引入路径、例外到期和新的通告都会让检查失败，不能只因通告 ID 相同而继续放行。前端运行时依赖也在 `devDependencies` 中，不能用 `pnpm audit --prod` 跳过它们。安全边界的变更需要对应的回归测试，不能从一次部署的信任假设推导一般保证。
 
 更新依赖后，如果原通告已不在审计结果中，检查会要求删除失效例外。运行 `python3 scripts/pnpm-audit.py --prune` 会在完整审计通过后只删除这些例外，不更新依赖、不增加覆盖项，也不延长到期日。CI 运行只读检查，不自动修改或提交源码。依赖升级时应先完成清理，再一并提交锁文件和例外记录。审计接口错误或无法解析的结果会让检查失败，不能据此清理例外。
 
-SQLx 暂时固定到上游提交 `ae659a0ca4e5e6708e589abc216f734deddb8e29`。它包含允许 `libsqlite3-sys 0.39.x` 的依赖范围修正，服务端和桌面版都使用 `libsqlite3-sys 0.39.1` 自带的 SQLite 3.54.1，修复 RUSTSEC-2026-0459。SQLx 0.9.0 的发布版仍将上限设为 `<0.38.0`，所以只更新锁文件不能选到修复版本。之后切回正式发布版时，两个 workspace 必须一起更新，并确认实际链接的 SQLite 不低于 3.54.0。
+服务端和桌面版均在 crates.io 上使用 `sqlx 0.9.1`，统一捆绑 `libsqlite3-sys 0.40.0` 自带的 SQLite 3.54.1，满足修复 RUSTSEC-2026-0459 所需的版本下限。今后更新 SQLx 时，两个 workspace 必须保持版本一致，并确认实际链接的 SQLite 不低于 3.54.0。
 
 ## Docker
 
