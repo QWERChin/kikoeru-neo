@@ -124,16 +124,26 @@ final class Driver {
         query.matching(NSPredicate(format: "label CONTAINS %@", text)).firstMatch
     }
 
-    /// The first element of any common kind whose label or identifier is one
-    /// of `names`, waiting up to `timeout` for one to appear.
+    /// The first enabled, hittable element of any common kind whose label or
+    /// identifier is one of `names`, waiting up to `timeout` for one to appear.
     func any(in app: XCUIApplication, _ names: [String], timeout: TimeInterval = 3) -> XCUIElement? {
-        let predicate = NSPredicate(format: "label IN %@ OR identifier IN %@", argumentArray: [names, names])
+        // iOS 26.5 labels Safari's address-bar StopButton as "Close"; never
+        // match it unless the caller explicitly asks for StopButton.
+        let predicate: NSPredicate
+        if names.contains("StopButton") {
+            predicate = NSPredicate(format: "label IN %@ OR identifier IN %@", argumentArray: [names, names])
+        } else {
+            predicate = NSPredicate(
+                format: "(label IN %@ OR identifier IN %@) AND identifier != %@",
+                argumentArray: [names, names, "StopButton"]
+            )
+        }
         let queries = [app.buttons, app.cells, app.menuItems, app.switches, app.staticTexts, app.links]
         var found: XCUIElement?
         _ = wait(timeout) {
             for query in queries {
                 let match = query.matching(predicate).firstMatch
-                if match.exists && match.isHittable {
+                if match.exists && match.isEnabled && match.isHittable {
                     found = match
                     return true
                 }
@@ -168,11 +178,17 @@ final class Driver {
     /// Sheets and tips Safari or the system may put over the page. A fresh
     /// Safari points at its menu with a tip whose close button swallows the
     /// next tap. The page's own close buttons are labelled 关闭, not Close.
+    /// Safari's address-bar StopButton is also labelled Close on iOS 26.5, so
+    /// exclude it instead of aborting an in-flight page load.
     func dismissPrompts() {
         for app in [browser, springboard] {
             for name in ["Not Now", "Never for This Website", "Don’t Allow", "Don't Allow", "Close"] {
-                let button = app.buttons[name].firstMatch
-                if button.exists && button.isHittable { button.tap() }
+                let predicate = NSPredicate(
+                    format: "(label == %@ OR identifier == %@) AND identifier != %@",
+                    name, name, "StopButton"
+                )
+                let button = app.buttons.matching(predicate).firstMatch
+                if button.exists && button.isEnabled && button.isHittable { button.tap() }
             }
         }
     }
@@ -182,9 +198,26 @@ final class Driver {
     func enter(_ text: String, into field: XCUIElement) throws {
         for _ in 0..<3 {
             field.tap()
-            if browser.keyboards.firstMatch.waitForExistence(timeout: 4) {
-                field.typeText(text)
-                return
+            let ready = wait(4) {
+                self.browser.keyboards.firstMatch.exists
+                    || self.browser.buttons["Continue"].exists
+                    || self.springboard.buttons["Continue"].exists
+            }
+            if ready {
+                // iOS 26.5 can still show the slide-to-type onboarding over the
+                // first keyboard despite the Preferences defaults.
+                for app in [browser, springboard] {
+                    let tour = app.buttons["Continue"].firstMatch
+                    if tour.exists && tour.isEnabled && tour.isHittable {
+                        tour.tap()
+                        pause(0.5)
+                        break
+                    }
+                }
+                if browser.keyboards.firstMatch.waitForExistence(timeout: 4) {
+                    field.typeText(text)
+                    return
+                }
             }
             dismissPrompts()
         }

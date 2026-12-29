@@ -103,16 +103,19 @@ extension Driver {
             throw CheckError("no Add to Home Screen after \(path)")
         }
         add.tap()
-        pause(2)
+        let standalone = safari.switches["Open as Web App"]
+        let confirm = safari.buttons["Add"].firstMatch
+        // The Add to Home Screen sheet populates asynchronously while Safari
+        // fetches manifest and icon metadata, keeping Add disabled until ready.
+        _ = wait(10) { standalone.exists || (confirm.exists && confirm.isEnabled) }
         screenshot("add-to-home-screen")
         dump(safari, "add-to-home-screen")
-        let standalone = safari.switches["Open as Web App"]
         if standalone.exists {
             note("“Open as Web App”开关", "value=\(String(describing: standalone.value))")
             if standalone.value as? String == "0" { standalone.tap() }
         }
-        guard tapAny(in: safari, ["Add"], timeout: 5) != nil else {
-            throw CheckError("no Add button on the Add to Home Screen sheet")
+        guard tapAny(in: safari, ["Add"], timeout: 10) != nil else {
+            throw CheckError("no enabled Add button on the Add to Home Screen sheet")
         }
         check("添加到主屏幕", true, path.joined(separator: " > "))
         pause(3)
