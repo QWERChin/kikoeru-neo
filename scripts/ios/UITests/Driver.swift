@@ -348,19 +348,21 @@ final class Driver {
     }
 
     /// Scrolls a web element into the unobstructed middle band of the screen
-    /// so fixed bottom chrome (the tab bar and mini player) neither covers it
-    /// nor intercepts the tap.
+    /// so fixed bottom chrome (the tab bar, mini player and floating video
+    /// window) neither covers it nor intercepts the tap.
     func scrollAndTap(_ element: XCUIElement) {
         let top = browser.frame.height * 0.12
-        let bottom = browser.frame.height * 0.62
+        let bottom = browser.frame.height * 0.56
         for _ in 0..<5 {
             guard element.exists else { break }
             let frame = element.frame
             let midY = frame.midY
             if !frame.isEmpty && midY >= top && midY <= bottom && element.isHittable { break }
             let scrollDown = frame.isEmpty || midY > bottom
-            let start = browser.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: scrollDown ? 0.62 : 0.28))
-            let end = browser.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: scrollDown ? 0.28 : 0.62))
+            // Drag near the left edge (clear of the right-docked floating
+            // video overlay and clear of Safari's left-edge back gesture).
+            let start = browser.coordinate(withNormalizedOffset: CGVector(dx: 0.12, dy: scrollDown ? 0.56 : 0.24))
+            let end = browser.coordinate(withNormalizedOffset: CGVector(dx: 0.12, dy: scrollDown ? 0.24 : 0.56))
             start.press(forDuration: 0.05, thenDragTo: end)
             pause(0.5)
             if !frame.isEmpty && abs(element.frame.midY - midY) < 5 { break }
@@ -403,7 +405,8 @@ final class Driver {
         }
         guard button.waitForExistence(timeout: 5) else { throw CheckError("no track \(track) on the work page") }
         scrollAndTap(button)
-        guard wait(timeout, until: { self.isPlaying }) else {
+        let current = prefixed(web.links, "打开播放页：\(track)")
+        guard wait(timeout, until: { self.isPlaying && current.exists }) else {
             screenshot("not-playing")
             throw CheckError("\(track) did not start playing within \(Int(timeout)) s")
         }

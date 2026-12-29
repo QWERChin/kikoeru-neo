@@ -194,7 +194,13 @@ extension Driver {
 
     func refreshRestore() throws {
         try play("02 middle tone")
-        pause(6)
+        try openPlayerPage()
+        // Wait for track 2 itself to play past 10 s instead of a fixed sleep,
+        // so slow buffering cannot pause it at 1 s and a false restart from 0
+        // cannot satisfy the restore check below.
+        guard wait(25, until: { self.clock().map { $0.duration == 50 && $0.position >= 10 } ?? false }) else {
+            throw CheckError("02 middle tone did not reach 10 s before pause: \(String(describing: clock()))")
+        }
         web.buttons["暂停"].firstMatch.tap()
         pause(2)
         let second = trackID("02 middle tone.mp3")
@@ -202,9 +208,11 @@ extension Driver {
             throw CheckError("the pause did not save a position on track 2: \(lastProgressText)")
         }
         check("暂停时服务器保存了位置", true, "\(saved)")
+        try openWorkPage()
         let method = reload()
         note("刷新页面的方式", method)
-        pause(3)
+        pause(2)
+        _ = trackButton("01 long tone").waitForExistence(timeout: 20)
         screenshot("after-reload")
         try openWorkPage()
         let resume = any(in: browser, ["继续播放", "已暂停", "播放"], timeout: 15)
@@ -214,8 +222,12 @@ extension Driver {
         scrollAndTap(resume)
         guard wait(15, until: { self.isPlaying }) else { throw CheckError("did not play after the reload") }
         try openPlayerPage()
-        let at = clock()
         let savedSeconds = saved.positionMs / 1000
+        _ = wait(5, every: 0.5) {
+            guard let at = self.clock() else { return false }
+            return at.duration == 50 && at.position >= savedSeconds - 1
+        }
+        let at = clock()
         let position = at?.position ?? -1
         // 02 middle tone is the only 50 s track, so the duration names it.
         check("刷新后从保存的那一轨和位置继续", at?.duration == 50 && position >= savedSeconds - 1 && position <= savedSeconds + 8, "saved \(savedSeconds) s on 02 middle tone, now \(String(describing: at))")
@@ -228,7 +240,12 @@ extension Driver {
         if let tapped = tapAny(in: safari, ["ReloadButton"], timeout: 2) {
             return "button \(tapped)"
         }
+        // Scrolling the work page collapses Safari's bottom bar; swiping down
+        // reveals the reload button before falling back to pull to refresh.
         web.swipeDown()
+        if let tapped = tapAny(in: safari, ["ReloadButton"], timeout: 2) {
+            return "button \(tapped)"
+        }
         web.swipeDown()
         return "pull to refresh"
     }
@@ -272,6 +289,7 @@ extension Driver {
     func transcode() throws {
         try play("04 transcode", within: 60)
         try openPlayerPage()
+        _ = wait(60, every: 1) { (self.clock()?.position ?? 0) > 0 }
         let moving = advancing()
         check("wma 转码后能播放", (moving?.1 ?? 0) > (moving?.0 ?? 0), "\(String(describing: moving))")
         screenshot("transcoded")
@@ -319,14 +337,19 @@ extension Driver {
             check("播放页有画中画按钮", false, labels(safari, .button))
             return
         }
-        if !isPlaying { web.buttons["播放"].firstMatch.tap() }
-        pip.tap()
-        pause(3)
-        screenshot("pip-in-safari")
-        // The page saves its position as it is hidden, so the baseline is
-        // the playhead at that moment, not whatever the server held before.
+        if !isPlaying {
+            web.buttons["播放"].firstMatch.tap()
+            _ = wait(5, until: { self.isPlaying })
+        }
+        // Record the playhead before tapping PiP and go home promptly:
+        // WebKit's tryToStartPictureInPicture times out after 5 s on the
+        // simulator, so waiting 3 s + screenshot + clock() before home() lets
+        // the timeout expire before backgrounding and suspends playback.
         let video = trackID("video/01 picture.mp4")
         let baseline = (clock()?.position ?? 0) * 1000
+        pip.tap()
+        pause(1)
+        screenshot("pip-in-safari")
         home()
         pause(2)
         // Whether the small window appeared is only in the screenshot. The
@@ -335,7 +358,7 @@ extension Driver {
         // without it.
         screenshot("pip-on-home-screen")
         dump(springboard, "pip-on-home-screen")
-        let later = waitForProgress(25) { $0.trackID == video && $0.positionMs >= baseline + 8000 }
+        let later = waitForProgress(25) { $0.trackID == video && $0.positionMs >= baseline + 10_000 }
         check("点画中画后回到桌面，视频继续播放", later != nil, "from \(baseline) ms, server: \(lastProgressText)")
         foreground(safari)
         let leave = web.descendants(matching: .any)["退出画中画"].firstMatch
@@ -348,6 +371,7 @@ extension Driver {
     func hls() throws {
         try play("02 picture", within: 60)
         try openPlayerPage()
+        _ = wait(60, every: 1) { (self.clock()?.position ?? 0) > 0 }
         let moving = advancing()
         check("mkv 走 HLS 能播放", (moving?.1 ?? 0) > (moving?.0 ?? 0), "\(String(describing: moving))")
         screenshot("hls")
