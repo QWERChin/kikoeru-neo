@@ -39,7 +39,7 @@ jobs:
       checks: ${{ steps.list.outputs.checks }}
       containers: ${{ steps.paths.outputs.containers }}
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
@@ -59,7 +59,7 @@ jobs:
               echo 'containers=false' >> "$GITHUB_OUTPUT"
             fi
           fi
-      - uses: cachix/install-nix-action@13d8dd58da0234aa297dedd986986ccb8e7f3e24 # v31.11.1
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
       # The list comes from the flake, so a new check runs here without
       # editing CI.
       - id: list
@@ -80,7 +80,7 @@ jobs:
     steps:
       # Check the pull request head rather than GitHub's synthetic merge
       # commit, so the source matches the contributor's checked revision.
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: ./.github/actions/nix
@@ -118,7 +118,7 @@ jobs:
       matrix:
         image: [server, dev]
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - name: Build and smoke-test server
