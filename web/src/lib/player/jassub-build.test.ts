@@ -11,16 +11,8 @@ describe('rewriteJassub', () => {
 			const id = resolve(`jassub${file.replace('/jassub', '')}`);
 			const out = rewriteJassub(id, readFileSync(id, 'utf8'));
 			expect(out).not.toBeNull();
-			expect(out).not.toMatch(/new URL\(["'](\.\/)?(jassub-worker\.wasm|default\.woff2)["']/);
+			expect(out).not.toMatch(/new URL\(["'](\.\/)?default\.woff2["']/);
 		}
-	});
-
-	it('keeps the worker fetching the wasm, whose URL JASSUB swaps in', () => {
-		const out = rewriteJassub(
-			'/w/node_modules/jassub/dist/wasm/jassub-worker.js',
-			'a(); fetch(new URL("jassub-worker.wasm", import.meta.url)); b();'
-		);
-		expect(out).toBe('a(); fetch("jassub-worker.wasm"); b();');
 	});
 
 	it('matches a Vite id with a query and Windows separators', () => {
@@ -29,9 +21,10 @@ describe('rewriteJassub', () => {
 	});
 
 	it('leaves every other module alone', () => {
-		const code = 'fetch(new URL("jassub-worker.wasm", import.meta.url))';
+		const code = "new URL('./default.woff2', import.meta.url).href";
 		expect(rewriteJassub('/w/src/lib/player/jassub-renderer.ts', code)).toBeNull();
 		expect(rewriteJassub('/w/node_modules/jassub/dist/worker/worker.js', code)).toBeNull();
+		expect(rewriteJassub('/w/node_modules/jassub/dist/wasm/jassub-worker.js?url', code)).toBeNull();
 	});
 
 	it('fails the build when an upgrade changed the expression', () => {

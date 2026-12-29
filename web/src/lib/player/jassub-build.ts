@@ -1,22 +1,14 @@
-// A Vite plugin that keeps two of JASSUB's files out of the build. Vite
-// emits a hashed copy of every `new URL(..., import.meta.url)` it finds, and
-// JASSUB names two files that this app never requests:
-// - the worker's own copy of the 2 MB WebAssembly. JASSUB's worker replaces
-//   `fetch` with one that always loads the `wasmUrl` jassub-renderer.ts
-//   passes, so the URL in the Emscripten glue is never used.
-// - its default font, which it adds only when `defaultFont` is unset.
-//   jassub-renderer.ts always sets it to the fallback fonts' family.
-// Both files would otherwise ship in every server binary and desktop app.
+// A Vite plugin that keeps JASSUB's default font out of the build. Vite emits
+// a hashed copy of every `new URL(..., import.meta.url)` it finds, and JASSUB
+// references its bundled default font only when `defaultFont` is unset.
+// jassub-renderer.ts always sets `defaultFont` to the fallback fonts' family,
+// so the font would otherwise ship unused in every server binary and desktop
+// app.
 import type { Plugin } from 'vite';
 
 type Rewrite = { file: string; from: string; to: string };
 
 export const JASSUB_REWRITES: readonly Rewrite[] = [
-	{
-		file: '/jassub/dist/wasm/jassub-worker.js',
-		from: 'fetch(new URL("jassub-worker.wasm", import.meta.url))',
-		to: 'fetch("jassub-worker.wasm")'
-	},
 	{
 		file: '/jassub/dist/jassub.js',
 		from: "new URL('./default.woff2', import.meta.url).href",
